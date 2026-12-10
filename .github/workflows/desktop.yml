@@ -111,6 +111,11 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
+      # Da dicembre 2026 l'immagine windows-latest non ha più unzip nella shell
+      # bash, che flutter-action usa per estrarre l'SDK.
+      - name: unzip per flutter-action
+        shell: bash
+        run: command -v unzip || choco install unzip -y --no-progress
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}

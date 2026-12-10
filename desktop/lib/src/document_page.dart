@@ -441,13 +441,6 @@ class _DocumentPageState extends State<DocumentPage> {
     );
   }
 
-  static const _previewLines = [
-    'Firmato con CIE da',
-    'Nome Cognome',
-    'il gg/mm/aaaa alle hh:mm',
-    'Firma elettronica avanzata',
-  ];
-
   /// La rotellina sopra il riquadro va comunque al visualizzatore.
   void _forwardWheel(PointerSignalEvent e) =>
       GestureBinding.instance.pointerSignalResolver.register(e, _pdf.handlePointerSignalEvent);
@@ -519,7 +512,7 @@ class _DocumentPageState extends State<DocumentPage> {
             child: SignatureBoxEditor(
               rect: r,
               scale: scale,
-              lines: _previewLines,
+              text: SignatureAppearanceText.preview,
               onChanged: (delta, corner) => _editBox(size, delta, corner),
               onPointerSignal: _forwardWheel,
             ),
