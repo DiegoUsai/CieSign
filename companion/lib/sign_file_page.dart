@@ -41,7 +41,7 @@ class _SignFilePageState extends State<SignFilePage> {
   int _existingSignatures = 0;
   String? _hint;
 
-  static const _boxW = 200.0, _boxH = 64.0;
+  static const _boxW = 170.0, _boxH = 40.0;
 
   @override
   void initState() {
@@ -158,13 +158,27 @@ class _SignFilePageState extends State<SignFilePage> {
                     color: const Color(0x220066CC),
                     border: Border.all(color: const Color(0xFF0066CC), width: 1.5),
                   ),
-                  padding: EdgeInsets.all(3 * scale),
-                  child: FittedBox(
-                    alignment: Alignment.topLeft,
-                    child: Text(
-                      'Firmato con CIE da\nNome Cognome\nil gg/mm/aaaa alle hh:mm\nFirma elettronica avanzata',
-                      style: TextStyle(fontSize: 10, color: Colors.grey.shade900, height: 1.25),
-                    ),
+                  padding: EdgeInsets.all(SignatureAppearanceText.padding * scale),
+                  alignment: Alignment.topLeft,
+                  // Stesse righe e stesso corpo del PDF firmato (calcolo nel pacchetto condiviso).
+                  child: Builder(
+                    builder: (context) {
+                      final layout = SignatureAppearanceText.preview.layout(box.width, box.height);
+                      return ClipRect(
+                        child: Text(
+                          layout.lines.join('\n'),
+                          softWrap: false,
+                          overflow: TextOverflow.clip,
+                          style: TextStyle(
+                            fontFamily: 'Helvetica',
+                            fontFamilyFallback: const ['Arial', 'Liberation Sans', 'Roboto'],
+                            fontSize: layout.fontSize * scale,
+                            color: Colors.grey.shade900,
+                            height: SignatureAppearanceText.lineHeight,
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),

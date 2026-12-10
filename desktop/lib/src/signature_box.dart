@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 /// Misure del riquadro della firma visibile, in punti PDF.
 class SignatureBoxGeometry {
-  static const defaultWidth = 200.0, defaultHeight = 64.0;
+  static const defaultWidth = 170.0, defaultHeight = 40.0;
   static const minWidth = 90.0, minHeight = 30.0;
 
   /// Riquadro centrato sul punto [center] (coordinate della pagina con y verso
@@ -55,16 +55,6 @@ class SignatureBoxGeometry {
     }
     return Rect.fromLTRB(left, top, right, bottom);
   }
-
-  /// Corpo del testo in punti, calcolato come nel flusso di aspetto generato
-  /// da PadesPreparation, così l'anteprima corrisponde al PDF firmato.
-  static double fontSize(double w, double h, List<String> lines) {
-    const pad = 4.0;
-    var size = (h - 2 * pad) / (lines.length * 1.25);
-    final longest = lines.fold(0, (a, l) => l.length > a ? l.length : a);
-    if (longest > 0) size = [size, (w - 2 * pad) / (longest * 0.55), 11.0].reduce(math.min);
-    return math.max(size, 1);
-  }
 }
 
 /// Riquadro della firma sopra la pagina: si trascina per spostarlo e si
@@ -74,7 +64,7 @@ class SignatureBoxEditor extends StatelessWidget {
     super.key,
     required this.rect,
     required this.scale,
-    required this.lines,
+    required this.text,
     required this.onChanged,
     this.onPointerSignal,
   });
@@ -82,7 +72,8 @@ class SignatureBoxEditor extends StatelessWidget {
   /// Riquadro in punti, con y verso il basso.
   final Rect rect;
   final double scale;
-  final List<String> lines;
+  /// Testo del riquadro: righe e corpo seguono il PDF firmato.
+  final SignatureAppearanceText text;
 
   /// Nuovo riquadro dopo uno spostamento ([corner] nullo) o un ridimensionamento.
   final void Function(Offset deltaPoints, Alignment? corner) onChanged;
@@ -95,7 +86,8 @@ class SignatureBoxEditor extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
-    final font = SignatureBoxGeometry.fontSize(rect.width, rect.height, lines) * scale;
+    final layout = text.layout(rect.width, rect.height);
+    final font = layout.fontSize * scale;
     Widget handle(Alignment a, MouseCursor cursor) => Align(
       alignment: a,
       child: MouseRegion(
@@ -134,11 +126,11 @@ class SignatureBoxEditor extends StatelessWidget {
                     color: const Color(0x220066CC),
                     border: Border.all(color: const Color(0xFF0066CC), width: 1.5),
                   ),
-                  padding: EdgeInsets.all(4 * scale),
+                  padding: EdgeInsets.all(SignatureAppearanceText.padding * scale),
                   alignment: Alignment.topLeft,
                   child: ClipRect(
                     child: Text(
-                      lines.join('\n'),
+                      layout.lines.join('\n'),
                       softWrap: false,
                       overflow: TextOverflow.clip,
                       style: TextStyle(
@@ -146,7 +138,7 @@ class SignatureBoxEditor extends StatelessWidget {
                         fontFamilyFallback: const ['Arial', 'Liberation Sans'],
                         fontSize: font,
                         color: Colors.grey.shade900,
-                        height: 1.25,
+                        height: SignatureAppearanceText.lineHeight,
                       ),
                     ),
                   ),
