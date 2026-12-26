@@ -1,0 +1,24 @@
+# Aggiornamenti delle dipendenze: una pull request al mese per gruppo. Quelli di
+# sicurezza arrivano subito, se sono attivi nelle impostazioni del repository.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      azioni: { patterns: ["*"] }
+  - package-ecosystem: pub
+    directories: [/desktop, /companion, "/packages/*"]
+    schedule: { interval: monthly }
+    groups:
+      dart: { patterns: ["*"] }
+  - package-ecosystem: npm
+    directory: /tools/signaling-worker
+    schedule: { interval: monthly }
+    groups:
+      worker: { patterns: ["*"] }
+  - package-ecosystem: maven
+    directory: /tools/dss-validator
+    schedule: { interval: monthly }
+    groups:
+      dss: { patterns: ["*"] }

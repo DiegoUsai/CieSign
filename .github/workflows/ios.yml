@@ -10,13 +10,19 @@ on:
   pull_request:
   workflow_dispatch:
 
+# I job leggono il codice e basta: nessuno può scrivere sul repository.
+permissions:
+  contents: read
+
 jobs:
   app-ios:
     name: Build iOS (non firmata)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
           flutter-version: "3.50.1"
@@ -36,11 +42,11 @@ jobs:
       - name: Pacchetti
         working-directory: companion/build/ios
         run: |
-          ditto -c -k --keepParent iphoneos/Runner.app cie-sign-ios-non-firmata.zip
-          ditto -c -k --keepParent iphonesimulator/Runner.app cie-sign-ios-simulatore.zip
-      - uses: actions/upload-artifact@v4
+          ditto -c -k --keepParent iphoneos/Runner.app firmami-ios-non-firmata.zip
+          ditto -c -k --keepParent iphonesimulator/Runner.app firmami-ios-simulatore.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: cie-sign-companion-ios
+          name: firmami-ios
           path: |
-            companion/build/ios/cie-sign-ios-non-firmata.zip
-            companion/build/ios/cie-sign-ios-simulatore.zip
+            companion/build/ios/firmami-ios-non-firmata.zip
+            companion/build/ios/firmami-ios-simulatore.zip

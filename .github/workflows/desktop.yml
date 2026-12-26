@@ -13,13 +13,19 @@ on:
 env:
   FLUTTER_VERSION: "3.50.1"
 
+# I job leggono il codice e basta: nessuno può scrivere sul repository.
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test e conformità delle firme
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -53,13 +59,25 @@ jobs:
         run: |
           flutter pub get
           flutter analyze --fatal-infos
+      # Due collegamenti WebRTC veri nello stesso processo, con la stretta di
+      # mano e un messaggio grande.
+      - name: Data channel WebRTC (ciesign_webrtc)
+        working-directory: packages/ciesign_webrtc/example
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-dev ninja-build clang xvfb pulseaudio pulseaudio-utils
+          # libwebrtc vuole una scheda audio anche per i soli dati: se ne finge una.
+          pulseaudio --daemonize=yes --exit-idle-time=-1
+          pactl load-module module-null-sink
+          flutter pub get
+          xvfb-run -a flutter test integration_test -d linux
       - name: App desktop
         working-directory: desktop
         run: |
           flutter pub get
           flutter analyze --fatal-infos
           flutter test
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "21"
@@ -69,7 +87,7 @@ jobs:
         run: mvn -q -B compile exec:java -Dexec.args="../../packages/ciesign_ades/test/resources/titolare-test.der $(ls ../../packages/ciesign_ades/build/test-output/* | tr '\n' ' ')"
       - name: File firmati di esempio
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: file-firmati-di-prova
           path: packages/ciesign_ades/build/test-output
@@ -78,17 +96,19 @@ jobs:
     name: Servizi di signaling (Firebase e Cloudflare)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "21"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Dipendenze
@@ -102,7 +122,7 @@ jobs:
       - name: Worker di Cloudflare in locale
         run: |
           (cd tools/signaling-worker && npx wrangler dev --port 8787 --ip 127.0.0.1 > ../../wrangler.log 2>&1 &)
-          for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:8787/v1/ice.json && break; sleep 1; done
+          for i in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:8787/ && break; sleep 1; done
           cd packages/ciesign_link && CIESIGN_TEST_SIGNALING_URL=http://127.0.0.1:8787 dart test -t servizio
 
   windows:
@@ -110,13 +130,15 @@ jobs:
     runs-on: windows-latest
     needs: test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       # Da dicembre 2026 l'immagine windows-latest non ha più unzip nella shell
       # bash, che flutter-action usa per estrarre l'SDK.
       - name: unzip per flutter-action
         shell: bash
         run: command -v unzip || choco install unzip -y --no-progress
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -126,9 +148,9 @@ jobs:
         run: |
           flutter pub get
           flutter build windows --release --dart-define=CIESIGN_SIGNALING_URL=${{ vars.CIESIGN_SIGNALING_URL }} --dart-define=CIESIGN_FIREBASE_API_KEY=${{ vars.CIESIGN_FIREBASE_API_KEY }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: cie-sign-windows
+          name: firmami-windows
           path: desktop/build/windows/x64/runner/Release
 
   macos:
@@ -136,8 +158,10 @@ jobs:
     runs-on: macos-latest
     needs: test
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -156,16 +180,16 @@ jobs:
           src="desktop/build/macos/Build/Products/Release/cie_sign_desktop.app"
           stage="$RUNNER_TEMP/dmg"
           mkdir -p "$stage"
-          ditto "$src" "$stage/CIE Sign.app"
-          codesign --verify --deep --strict "$stage/CIE Sign.app"
-          lipo -archs "$stage/CIE Sign.app/Contents/MacOS/cie_sign_desktop"
+          ditto "$src" "$stage/Firmami.app"
+          codesign --verify --deep --strict "$stage/Firmami.app"
+          lipo -archs "$stage/Firmami.app/Contents/MacOS/cie_sign_desktop"
           ln -s /Applications "$stage/Applicazioni"
-          cp desktop/macos/LEGGIMI.md "$stage/LEGGIMI - come aprire CIE Sign.md"
+          cp desktop/macos/LEGGIMI.md "$stage/LEGGIMI - come aprire Firmami.md"
           version=$(grep '^version:' desktop/pubspec.yaml | sed 's/version: *//; s/+.*//')
-          hdiutil create -volname "CIE Sign" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "cie-sign-macos-$version.dmg"
-          echo "DMG=cie-sign-macos-$version.dmg" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
+          hdiutil create -volname "Firmami" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "firmami-macos-$version.dmg"
+          echo "DMG=firmami-macos-$version.dmg" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: cie-sign-macos
+          name: firmami-macos
           path: ${{ env.DMG }}
           compression-level: 0
