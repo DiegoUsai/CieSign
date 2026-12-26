@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:ciesign_ades/ciesign_ades.dart' show ContainedFile, Unwrapper;
 import 'package:ciesign_link/ciesign_link.dart';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,11 +8,13 @@ import 'package:material_ui/material_ui.dart';
 import 'cie_bridge.dart';
 import 'link_service.dart';
 import 'pin_unlock.dart';
+import 'requested_document_page.dart';
 
 /// Richiesta arrivata dal PC: firma di un documento (UC3) oppure lettura del
 /// certificato, quando il telefono non lo conosce ancora.
 ///
-/// L'utente vede il nome del documento e l'impronta dichiarata, inserisce il
+/// L'utente vede il nome del documento e l'impronta dichiarata, può chiedere
+/// il documento al PC per leggerlo qui (UC10), inserisce il
 /// PIN e avvicina la CIE; il telefono fa firmare alla carta l'impronta degli
 /// attributi firmati ricevuti dal PC e risponde sul canale cifrato.
 class RequestPage extends StatefulWidget {
@@ -43,6 +46,146 @@ class _RequestPageState extends State<RequestPage> with PinUnlockMixin {
 
   SignRequest? get _sign => widget.request is SignRequest ? widget.request as SignRequest : null;
 
+  DocumentDownload? _download;
+  StreamSubscription<DocumentChunk>? _chunkSub;
+  Timer? _stall;
+  ContainedFile? _document;
+  String? _documentError;
+
+  /// Il documento ricevuto non è quello degli attributi da firmare: il PC, o
+  /// chi lo controlla, mostra una cosa e ne fa firmare un'altra.
+  bool _mismatch = false;
+
+  /// Chiede il documento al PC, lo ricompone e controlla che sia quello che la
+  /// carta firmerebbe.
+  Future<void> _viewDocument() async {
+    final s = _sign!;
+    if (_document != null) {
+      await _openDocument();
+      return;
+    }
+    final d = DocumentDownload(s);
+    setState(() {
+      _download = d;
+      _documentError = null;
+    });
+    void fail(String text) {
+      _stall?.cancel();
+      _chunkSub?.cancel();
+      if (mounted) {
+        setState(() {
+          _download = null;
+          _documentError = text;
+        });
+      }
+    }
+
+    void watch() {
+      _stall?.cancel();
+      _stall = Timer(const Duration(seconds: 20), () => fail('Il PC non ha inviato il documento: riprova.'));
+    }
+
+    watch();
+    _chunkSub?.cancel();
+    _chunkSub = widget.link.documentChunks.listen((c) async {
+      if (c.id != s.id) return;
+      final Uint8List? bytes;
+      try {
+        if (d.received == 0) s.extendForReading();
+        bytes = d.add(c);
+      } on LinkException catch (e) {
+        return fail(e.message);
+      }
+      watch();
+      if (mounted) setState(() {});
+      if (bytes == null) return;
+      _stall?.cancel();
+      await _chunkSub?.cancel();
+      await _received(s, bytes);
+    });
+    try {
+      await widget.link.send(DocumentRequest(s.id));
+    } on Object catch (e) {
+      fail(linkErrorText(e));
+    }
+  }
+
+  Future<void> _received(SignRequest s, Uint8List bytes) async {
+    var same = false;
+    try {
+      same = await DocumentDownload.matchesAsync(s, bytes);
+    } on Object {
+      same = false;
+    }
+    if (!mounted || _answered) return;
+    if (!same) {
+      setState(() {
+        _download = null;
+        _mismatch = true;
+        _error =
+            'Il documento inviato dal PC non corrisponde a quello da firmare. La firma è bloccata: controlla il PC '
+            'prima di riprovare.';
+      });
+      await _reply(
+        SignError(s.id, 'DOCUMENT_MISMATCH', 'Il documento non corrisponde a quello da firmare'),
+        close: false,
+      );
+      return;
+    }
+    final tree = await Unwrapper.openAsync(s.documentName, bytes);
+    if (!mounted) return;
+    setState(() {
+      _download = null;
+      _document = tree;
+    });
+    await _openDocument();
+  }
+
+  Future<void> _openDocument() =>
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => RequestedDocumentPage(tree: _document!)));
+
+  /// Pulsante, avanzamento o esito del confronto.
+  Widget _documentRow(SignRequest s, ThemeData theme) {
+    final d = _download;
+    if (d != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text('Ricezione del documento dal PC…'),
+            const SizedBox(height: 8),
+            LinearProgressIndicator(
+              value: d.received == 0 ? null : d.progress,
+              semanticsLabel: 'Ricezione del documento',
+            ),
+          ],
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 8),
+        if (_document != null)
+          Row(
+            children: [
+              Icon(Icons.check_circle, color: Colors.green.shade700),
+              const SizedBox(width: 8),
+              const Expanded(child: Text('Documento controllato: è proprio quello che firmerai.')),
+            ],
+          ),
+        OutlinedButton.icon(
+          key: const ValueKey('vedi-documento'),
+          onPressed: _busy ? null : _viewDocument,
+          icon: const Icon(Icons.visibility_outlined),
+          label: Text(_document == null ? 'Vedi il documento prima di firmare' : 'Rivedi il documento'),
+        ),
+        if (_documentError != null) Text(_documentError!, style: TextStyle(color: theme.colorScheme.error)),
+      ],
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -65,14 +208,26 @@ class _RequestPageState extends State<RequestPage> with PinUnlockMixin {
       if (s == null || c.id != s.id) return;
       _answered = true;
       if (_busy) await widget.bridge.cancel();
+      // Chiude anche il documento, se lo si sta leggendo.
+      if (mounted) Navigator.of(context).popUntil((r) => r == _route || r.isFirst);
       if (mounted) Navigator.of(context).pop();
     });
+  }
+
+  Route<Object?>? _route;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = ModalRoute.of(context);
   }
 
   @override
   void dispose() {
     _ticker?.cancel();
     _cancelSub?.cancel();
+    _chunkSub?.cancel();
+    _stall?.cancel();
     widget.bridge.onStatus = null;
     // Chiudendo la pagina senza rispondere, il PC riceve un rifiuto.
     final s = _sign;
@@ -85,13 +240,14 @@ class _RequestPageState extends State<RequestPage> with PinUnlockMixin {
     try {
       await widget.link.send(m);
     } on Object catch (e) {
-      if (mounted) setState(() => _error = 'Risposta non inviata al PC: $e');
+      if (mounted) setState(() => _error = 'Risposta non inviata al PC. ${linkErrorText(e)}.');
       return;
     }
     if (close && mounted) Navigator.of(context).pop(true);
   }
 
   Future<void> _start() async {
+    if (_mismatch) return;
     final s = _sign;
     if (s != null && s.isExpired()) {
       await _reply(SignRejected(s.id, 'expired'), close: false);
@@ -117,7 +273,10 @@ class _RequestPageState extends State<RequestPage> with PinUnlockMixin {
           SignError(s.id, 'CERT_CHANGED', 'La CIE avvicinata non è quella registrata sul telefono: riprova dal PC'),
           close: false,
         );
-        setState(() => _error = 'Hai avvicinato una CIE diversa da quella registrata. Ora è registrata questa: riprova dal PC.');
+        setState(
+          () =>
+              _error = 'Hai avvicinato una CIE diversa da quella registrata. Ora è registrata questa: riprova dal PC.',
+        );
       } else if (r.signatureValid != true) {
         await _reply(SignError(s.id, 'CIE_ERROR', 'La firma della carta non corrisponde al certificato'), close: false);
         setState(() => _error = 'La firma della carta non corrisponde al certificato.');
@@ -132,7 +291,8 @@ class _RequestPageState extends State<RequestPage> with PinUnlockMixin {
     } on CieError catch (e) {
       final vaultText = vaultErrorText(e);
       if (e.code == 'CANCELLED' && _answered) return;
-      final retry = e.code == 'WRONG_PIN' || e.code == 'TAG_LOST' || e.code == 'CANCELLED' || e.code.startsWith('VAULT_');
+      final retry =
+          e.code == 'WRONG_PIN' || e.code == 'TAG_LOST' || e.code == 'CANCELLED' || e.code.startsWith('VAULT_');
       if (s != null && !retry) await _reply(SignError(s.id, e.code, e.message, e.remainingAttempts), close: false);
       if (mounted) setState(() => _error = vaultText ?? _errorText(e));
     } finally {
@@ -146,9 +306,10 @@ class _RequestPageState extends State<RequestPage> with PinUnlockMixin {
   }
 
   String _errorText(CieError e) => switch (e.code) {
-    'WRONG_PIN' => e.remainingAttempts == 1
-        ? 'PIN errato. Resta un solo tentativo: un altro errore blocca la carta.'
-        : 'PIN errato. Tentativi rimasti: ${e.remainingAttempts ?? '?'}.',
+    'WRONG_PIN' =>
+      e.remainingAttempts == 1
+          ? 'PIN errato. Resta un solo tentativo: un altro errore blocca la carta.'
+          : 'PIN errato. Tentativi rimasti: ${e.remainingAttempts ?? '?'}.',
     'PIN_BLOCKED' => 'Il PIN è bloccato. Si sblocca con il PUK tramite l\'app CieID o il Software CIE.',
     'TAG_LOST' => 'La carta si è allontanata: tienila ferma e riprova.',
     'CANCELLED' => 'Operazione annullata.',
@@ -176,8 +337,16 @@ class _RequestPageState extends State<RequestPage> with PinUnlockMixin {
               _row('Dimensione', _size(s.documentSize)),
               if (s.visiblePage != null) _row('Firma visibile', 'pagina ${s.visiblePage}'),
               _row('Impronta del documento', _digest(s)),
+              if (s.documentAvailable && !_answered) _documentRow(s, theme),
               if (left != null && !_answered)
-                _row('Scade tra', left > 0 ? '$left secondi' : 'scaduta'),
+                _row(
+                  'Scade tra',
+                  left > 90
+                      ? '${(left / 60).ceil()} minuti'
+                      : left > 0
+                      ? '$left secondi'
+                      : 'scaduta',
+                ),
             ] else
               Text(
                 '$pcName chiede il certificato della tua CIE, che serve a preparare la firma. '
@@ -224,9 +393,8 @@ class _RequestPageState extends State<RequestPage> with PinUnlockMixin {
     );
   }
 
-  static String _size(int b) => b < 1024 * 1024
-      ? '${(b / 1024).toStringAsFixed(0)} KB'
-      : '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
+  static String _size(int b) =>
+      b < 1024 * 1024 ? '${(b / 1024).toStringAsFixed(0)} KB' : '${(b / (1024 * 1024)).toStringAsFixed(1)} MB';
 
   static String _digest(SignRequest s) {
     try {

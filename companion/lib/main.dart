@@ -39,6 +39,9 @@ class CieSignCompanionApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: FirmamiColors.appName,
+      locale: FirmamiInfo.locale,
+      supportedLocales: const [FirmamiInfo.locale],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
       theme: _theme(Brightness.light),
       darkTheme: _theme(Brightness.dark),
       // Lo splash animato parte solo nell'app vera; i test passano [home].
@@ -103,7 +106,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final initial = await _bridge.initialLink();
       if (initial != null) _onLink(initial);
     } on Object catch (e) {
-      setState(() => _openError = '$e');
+      debugPrint('Avvio: $e');
+      if (mounted) {
+        setState(() => _openError = 'Una parte dell\'app non si è avviata. Chiudila e riaprila; se succede ancora, libera un po\' di spazio.');
+      }
     }
   }
 
@@ -193,8 +199,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (ws == null) return;
     final files = await FilePicker.pickFiles(dialogTitle: 'Apri uno o più documenti');
     if (files.isEmpty || !mounted) return;
-    await ws.openFiles([for (final f in files) (name: f.name, read: f.readAsBytes)]);
-    if (mounted) await _showWork();
+    final unreadable = await ws.openFiles([for (final f in files) (name: f.name, read: f.readAsBytes)]);
+    if (unreadable.isNotEmpty) _snack('File non leggibili: ${unreadable.join(', ')}');
+    if (mounted && unreadable.length < files.length) await _showWork();
   }
 
   Future<void> _resume() async {
@@ -355,6 +362,7 @@ class _PrototypePageState extends State<PrototypePage> {
   @override
   void initState() {
     super.initState();
+    _bridge.protectScreen(true);
     _bridge.onStatus = (s) {
       if (mounted) setState(() => _status = s);
     };
@@ -364,6 +372,7 @@ class _PrototypePageState extends State<PrototypePage> {
   @override
   void dispose() {
     _bridge.onStatus = null;
+    _bridge.protectScreen(false);
     _pin.dispose();
     _text.dispose();
     super.dispose();

@@ -8,7 +8,9 @@ import 'package:cie_sign_companion/main.dart';
 import 'package:cie_sign_companion/recents_page.dart';
 import 'package:cie_sign_companion/workspace.dart';
 import 'package:ciesign_docset/ciesign_docset.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 
 void main() {
   late Directory dir;
@@ -68,6 +70,53 @@ void main() {
     expect(find.text('secondo documento'), findsOneWidget);
     expect(find.text('2 di 2'), findsOneWidget);
     expect(find.text('Firma'), findsOneWidget);
+    await done(tester);
+  });
+
+  testWidgets('PDF modificato dopo la firma e busta danneggiata: mai "valida" o "non contiene firme"', (tester) async {
+    const res = '../packages/ciesign_ades/test/resources';
+    final changed = File('$res/firme/modificato-dopo-la-firma.pdf').readAsBytesSync();
+    final p7m = File('$res/firme/rsa-sha512.txt.p7m').readAsBytesSync();
+    await tester.runAsync(() async {
+      dir = await Directory.systemTemp.createTemp('firmami-test');
+      ws = await MobileWorkspace.open(dir: dir, network: false);
+      await ws.openFiles([
+        (name: 'contratto.pdf', read: () async => changed),
+        (name: 'offerta.txt.p7m', read: () async => p7m.sublist(0, p7m.length - 200)),
+      ]);
+    });
+    // L'anteprima (pdfrx) chiede la cartella temporanea al sistema.
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      const MethodChannel('plugins.flutter.io/path_provider'),
+      (call) async => dir.path,
+    );
+    final handle = tester.ensureSemantics();
+    await tester.pumpWidget(CieSignCompanionApp(
+      home: DocumentPage(ws: ws, bridge: CieBridge(), signedStore: SignedStore(dir)),
+    ));
+    await tester.pump();
+    expect(find.textContaining(', valida'), findsNothing);
+    await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
+    await tester.tap(find.byIcon(Icons.expand_more));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('versione-firmata')), findsOneWidget);
+    await tester.runAsync(() => ws.select(1));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('non contiene firme'), findsNothing);
+    expect(find.textContaining('Non è stato possibile leggere le firme'), findsOneWidget);
+    handle.dispose();
+    await done(tester);
+  });
+
+  testWidgets('due file diversi con lo stesso nome non si sovrascrivono', (tester) async {
+    await setUpWs(tester, {'a.txt': 'primo'});
+    await tester.runAsync(() => ws.openFiles([
+      (name: 'a.txt', read: () async => utf8.encode('terzo')),
+      (name: 'rotto.txt', read: () async => throw const FileSystemException('illeggibile')),
+    ]));
+    expect(File('${dir.path}/fascicolo/a.txt').readAsStringSync(), 'primo');
+    expect(File('${dir.path}/fascicolo/a (2).txt').readAsStringSync(), 'terzo');
     await done(tester);
   });
 

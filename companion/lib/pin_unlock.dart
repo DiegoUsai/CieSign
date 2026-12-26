@@ -25,11 +25,13 @@ mixin PinUnlockMixin<T extends StatefulWidget> on State<T> {
   @override
   void initState() {
     super.initState();
+    pinBridge.protectScreen(true);
     refreshVault();
   }
 
   @override
   void dispose() {
+    pinBridge.protectScreen(false);
     pinController.dispose();
     super.dispose();
   }

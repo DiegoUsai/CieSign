@@ -1,14 +1,13 @@
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:ciesign_ades/ciesign_ades.dart';
 import 'package:ciesign_docset/ciesign_docset.dart';
 import 'package:ciesign_link/ciesign_link.dart' show SignFormat;
 import 'package:material_ui/material_ui.dart';
-import 'package:pdfrx/pdfrx.dart' as rx;
 import 'package:share_plus/share_plus.dart';
 
 import 'cie_bridge.dart';
+import 'content_preview.dart';
 import 'local_sign.dart';
 import 'sign_file_page.dart';
 import 'workspace.dart';
@@ -184,7 +183,7 @@ class _DocumentPageState extends State<DocumentPage> {
           ),
           body: SafeArea(
             child: switch (item.status) {
-              DocStatus.error => Center(child: Padding(padding: const EdgeInsets.all(24), child: Text('File non leggibile: ${item.error}'))),
+              DocStatus.error => Center(child: Padding(padding: const EdgeInsets.all(24), child: Text('${item.error}', textAlign: TextAlign.center))),
               DocStatus.ready when item.tree != null => _body(item, theme),
               _ => const Center(child: CircularProgressIndicator()),
             },
@@ -234,7 +233,7 @@ class _DocumentPageState extends State<DocumentPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _banner(item, evals, theme),
-        if (_details) Flexible(child: _signatureList(evals, theme)),
+        if (_details) Flexible(child: _signatureList(item, evals, theme)),
         if (files.length > 1 || tree.isContainer) _filesStrip(item, files, viewing, marks, theme),
         if (!_details && viewing != null) Expanded(child: _preview(item, viewing, theme)),
       ],
@@ -242,7 +241,8 @@ class _DocumentPageState extends State<DocumentPage> {
   }
 
   Widget _banner(DocItem item, List<SignatureEvaluation> evals, ThemeData theme) {
-    final worst = evals.isEmpty ? null : worstOutcome(evals);
+    final error = item.tree?.firstSignatureError;
+    final worst = evals.isEmpty && error == null ? null : worstOutcome(evals, error: error != null);
     final color = outcomeColor(worst, theme);
     final firstProblem = evals.where((e) => e.outcome != Outcome.valid).firstOrNull;
     return Material(
@@ -253,13 +253,14 @@ class _DocumentPageState extends State<DocumentPage> {
           padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
           child: Row(
             children: [
-              Icon(outcomeIcon(worst), color: color),
+              ExcludeSemantics(child: Icon(outcomeIcon(worst), color: color)),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(overallText(evals), style: theme.textTheme.titleSmall?.copyWith(color: color)),
+                    Text(overallText(evals, error: error != null), style: theme.textTheme.titleSmall?.copyWith(color: color)),
+                    if (error != null) Text(error, style: theme.textTheme.bodySmall),
                     if (firstProblem?.reason != null) Text(firstProblem!.reason!, style: theme.textTheme.bodySmall),
                     if (ws.reference != null)
                       Text('Verifica al ${formatDay(ws.reference!)}', style: theme.textTheme.bodySmall),
@@ -282,13 +283,13 @@ class _DocumentPageState extends State<DocumentPage> {
     );
   }
 
-  Widget _signatureList(List<SignatureEvaluation> evals, ThemeData theme) {
+  Widget _signatureList(DocItem item, List<SignatureEvaluation> evals, ThemeData theme) {
     return ListView(
       shrinkWrap: true,
       children: [
         for (final e in evals)
           ListTile(
-            leading: Icon(outcomeIcon(e.outcome), color: outcomeColor(e.outcome, theme)),
+            leading: ExcludeSemantics(child: Icon(outcomeIcon(e.outcome), color: outcomeColor(e.outcome, theme))),
             title: Text(e.headline),
             subtitle: Text([e.verdict, ?e.reason, ?e.where].join(' · ')),
             trailing: const Icon(Icons.chevron_right),
@@ -296,6 +297,37 @@ class _DocumentPageState extends State<DocumentPage> {
               context: context,
               isScrollControlled: true,
               builder: (_) => SignatureDetails(e),
+            ),
+          ),
+        for (final e in evals)
+          if (e.report.signedLength != null && e.report.laterChanges.index > LaterChanges.signaturesOnly.index)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: OutlinedButton.icon(
+                key: const ValueKey('versione-firmata'),
+                onPressed: () => _showSigned(item, e),
+                icon: const Icon(Icons.history_edu_outlined),
+                label: Text('Vedi la versione firmata da ${e.title}'),
+              ),
+            ),
+        if (ws.set.checker != null && evals.any(needsRevocationConsent))
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Per sapere se il certificato è stato revocato, Firmami deve contattare i servizi indicati nel '
+                  'certificato stesso. Il gestore di quei servizi potrà vedere il tuo indirizzo di rete.',
+                  style: theme.textTheme.bodySmall,
+                ),
+                TextButton.icon(
+                  key: const ValueKey('controlla-revoca'),
+                  onPressed: () => ws.set.checkRevocationsNow(item),
+                  icon: const Icon(Icons.travel_explore),
+                  label: const Text('Controlla la revoca'),
+                ),
+              ],
             ),
           ),
         Padding(
@@ -337,44 +369,20 @@ class _DocumentPageState extends State<DocumentPage> {
     );
   }
 
-  Widget _preview(DocItem item, ContainedFile f, ThemeData theme) {
-    switch (f.kind) {
-      case ContentKind.pdf:
-        return ColoredBox(
-          color: Colors.grey.shade300,
-          child: rx.PdfViewer.data(
-            f.bytes,
-            sourceName: '${f.fingerprint}.pdf',
-            params: rx.PdfViewerParams(backgroundColor: Colors.grey.shade300),
-          ),
-        );
-      case ContentKind.image:
-        return InteractiveViewer(child: Center(child: Image.memory(f.bytes)));
-      case ContentKind.text || ContentKind.xml:
-        return SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: SelectableText(utf8.decode(f.bytes, allowMalformed: true), style: const TextStyle(fontFamily: 'monospace', fontSize: 12)),
-        );
-      default:
-        return Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.insert_drive_file_outlined, size: 64),
-                const SizedBox(height: 12),
-                Text(f.note ?? 'Anteprima non disponibile per ${f.name}.', textAlign: TextAlign.center),
-                const SizedBox(height: 16),
-                FilledButton.tonalIcon(
-                  onPressed: () => _openExternal(item, f),
-                  icon: const Icon(Icons.open_in_new),
-                  label: const Text("Apri con un'altra app"),
-                ),
-              ],
-            ),
-          ),
-        );
+  Widget _preview(DocItem item, ContainedFile f, ThemeData theme) =>
+      ContentPreview(file: f, onOpenExternal: () => _openExternal(item, f));
+
+  /// Mostra il PDF com'era quando è stato firmato.
+  void _showSigned(DocItem item, SignatureEvaluation e) {
+    for (final (f, r) in item.tree!.allSignatures) {
+      if (!identical(r, e.report)) continue;
+      final v = signedVersionOf(f, r);
+      if (v != null) {
+        setState(() {
+          _viewing = v;
+          _details = false;
+        });
+      }
     }
   }
 }
@@ -495,7 +503,9 @@ class DossierPage extends StatelessWidget {
                     itemBuilder: (context, i) {
                       final it = items[i];
                       final marks = ws.set.marksOf(it);
-                      final o = it.tree != null ? (it.evaluationsAt(ws.reference).isEmpty ? null : worstOutcome(it.evaluationsAt(ws.reference))) : it.outcome;
+                      final o = it.tree != null ? (it.evaluationsAt(ws.reference).isEmpty && !it.hasUnreadableSignatures
+                              ? null
+                              : worstOutcome(it.evaluationsAt(ws.reference), error: it.hasUnreadableSignatures)) : it.outcome;
                       return Dismissible(
                         key: ValueKey(it.source.id),
                         direction: DismissDirection.endToStart,

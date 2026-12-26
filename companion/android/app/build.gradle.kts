@@ -15,12 +15,9 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "io.github.diegousai.cie_sign_companion"
-        // You can update the following values to match your application needs.
-        // For more information, see: https://flutter.dev/to/review-gradle-config.
-        // Android 6.0, come previsto nelle specifiche e dall'SDK ufficiale della CIE.
-        minSdk = 23
+        // Android 7.0: è il minimo di Flutter 3.50 e del portachiavi (flutter_secure_storage).
+        minSdk = 24
         targetSdk = flutter.targetSdkVersion
         // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
         // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
@@ -30,12 +27,27 @@ android {
         versionName = flutter.versionName
     }
 
+    // Chiave di rilascio dalle variabili d'ambiente (i secrets di GitHub nel
+    // workflow). Senza, la build di rilascio resta non firmata e non si installa:
+    // la chiave di debug è uguale per tutti e non garantisce nulla.
+    val releaseKeystore = System.getenv("FIRMAMI_KEYSTORE")?.takeIf { it.isNotBlank() }
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("FIRMAMI_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("FIRMAMI_KEY_ALIAS")
+                keyPassword = System.getenv("FIRMAMI_KEY_PASSWORD")
+            }
+        }
+    }
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = releaseKeystore?.let { signingConfigs.getByName("release") }
+            // Codice e risorse interi finché la riduzione non è provata su un telefono.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }

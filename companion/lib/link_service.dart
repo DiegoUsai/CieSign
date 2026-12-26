@@ -6,6 +6,19 @@ import 'package:ciesign_link/ciesign_link.dart';
 import 'package:ciesign_webrtc/ciesign_webrtc.dart';
 import 'package:flutter/foundation.dart';
 
+import 'key_store.dart';
+import 'pc_finder.dart';
+
+/// Problema di collegamento in parole semplici; il dettaglio va nel registro.
+String linkErrorText(Object e) {
+  if (e is LinkException) return e.message;
+  debugPrint('Collegamento: $e');
+  return switch (e) {
+    SocketException() || TimeoutException() => 'Collegamento non riuscito: controlla la rete e riprova',
+    _ => 'Il collegamento con il PC si è interrotto',
+  };
+}
+
 /// PC abbinato, con gli indirizzi letti dal QR code per ricollegarsi.
 class PairedPc {
   PairedPc(this.device, this.addresses);
@@ -45,8 +58,12 @@ class PairingAttempt {
 /// Collegamento dello smartphone al PC: identità del telefono, PC abbinato,
 /// certificato della CIE già letto e sessione cifrata attiva.
 ///
-/// Nel prototipo i dati stanno in un file privato dell'app; il seme della
-/// chiave andrà nell'Android Keystore prima della beta.
+/// Il seme della chiave privata sta nell'Android Keystore o nel Portachiavi di
+/// iOS; nel file dell'app restano il PC abbinato, i suoi indirizzi e il
+/// certificato della CIE, che non sono segreti.
+///
+/// Se l'indirizzo del PC è cambiato, per esempio dopo un riavvio del router,
+/// il telefono lo ritrova con mDNS e lo ricorda, senza un nuovo abbinamento.
 ///
 /// Il collegamento usa la rete locale. Se la build ha un servizio di
 /// signaling e l'utente lo attiva ("Non sono sulla stessa rete"), passa anche
@@ -54,41 +71,63 @@ class PairingAttempt {
 /// un'altra Wi-Fi. Quando il PC non risponde e l'opzione è spenta, l'app la
 /// propone ([InternetSuggested]).
 class PhoneLink extends ChangeNotifier {
-  PhoneLink._(this._file, this._internet, this.identity, this.pc, this.certificate, this._rendezvous);
+  PhoneLink._(
+    this._file,
+    this._internet,
+    this.identity,
+    this.pc,
+    this.certificate,
+    this._rendezvous,
+    this._finder,
+    this.keyInSystemStore,
+  );
+
+  static const _seedKey = 'ciesign.telefono.seme';
 
   static Future<PhoneLink> open(
     Directory dir, {
     required String deviceName,
     SignalingConfig? signaling,
     PeerLinkFactory peers = createWebRtcPeer,
+    KeyStore? keyStore,
+    PcFinder finder = findPcWithMdns,
   }) async {
+    final store = keyStore ?? (Platform.isAndroid || Platform.isIOS ? SystemKeyStore() : MemoryKeyStore(broken: true));
     final file = File('${dir.path}${Platform.pathSeparator}collegamento.json');
     Map<String, Object?> j = {};
     if (file.existsSync()) {
       try {
         j = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
-      } on FormatException {
+      } on Object {
+        // File danneggiato: si riparte da un nuovo abbinamento.
         j = {};
       }
     }
     final idJson = j['identity'] as Map<String, Object?>?;
-    final identity = idJson != null ? await DeviceIdentity.fromJson(idJson) : await DeviceIdentity.create(deviceName);
-    final pcJson = j['pc'] as Map<String, Object?>?;
+    final loaded = await loadIdentity(idJson, store, seedKey: _seedKey, fallbackName: deviceName);
+    // Con un'identità nuova il PC non riconosce più questo telefono.
+    final pcJson = loaded.isNew ? null : j['pc'] as Map<String, Object?>?;
     final cert = j['certificate'] as String?;
     final config = signaling ?? SignalingConfig.fromEnvironment();
     final link = PhoneLink._(
       file,
       j['internet'] == true,
-      identity,
+      loaded.identity,
       pcJson == null ? null : PairedPc.fromJson(pcJson),
       cert == null ? null : base64.decode(cert),
       config == null ? null : Rendezvous(SignalingClient(config), peers),
+      finder,
+      loaded.inSystemStore,
     );
     link._save();
     return link;
   }
 
   final File _file;
+  final PcFinder _finder;
+
+  /// Vero se il seme della chiave è protetto dal sistema operativo.
+  final bool keyInSystemStore;
   final DeviceIdentity identity;
   final Rendezvous? _rendezvous;
   PairedPc? pc;
@@ -138,6 +177,11 @@ class PhoneLink extends ChangeNotifier {
   /// [SignRequest] e [Cancel].
   Stream<LinkMessage> get requests => _requests.stream;
 
+  final _chunks = StreamController<DocumentChunk>.broadcast();
+
+  /// Blocchi del documento chiesto con [DocumentRequest] (UC10).
+  Stream<DocumentChunk> get documentChunks => _chunks.stream;
+
   /// Primo abbinamento: si collega agli indirizzi del QR code e fa la
   /// stretta di mano; poi l'utente confronta il codice di sei cifre.
   Future<PairingAttempt> startPairing(PairingOffer offer) async {
@@ -164,15 +208,41 @@ class PhoneLink extends ChangeNotifier {
     return attempt;
   }
 
+  static const _discoveryTime = Duration(milliseconds: 2500);
+
+  /// Collegamento sulla rete locale: prova insieme gli indirizzi conosciuti e
+  /// quelli trovati con mDNS, e tiene il primo che risponde.
+  Future<FrameChannel> _openLan(List<String> known, Future<List<String>>? found) {
+    final attempts = [
+      if (known.isNotEmpty) PhoneLinkClient.connect(known),
+      if (found != null)
+        found.then((a) => PhoneLinkClient.connect([for (final x in a) if (!known.contains(x)) x])),
+    ];
+    final first = Completer<FrameChannel>();
+    var left = attempts.length;
+    if (left == 0) first.completeError(const LinkException('Il PC non risponde sulla rete locale'));
+    for (final a in attempts) {
+      a.then(
+        (ch) => first.isCompleted ? ch.close() : first.complete(ch),
+        onError: (Object e) {
+          if (--left == 0 && !first.isCompleted) first.completeError(e);
+        },
+      );
+    }
+    return first.future;
+  }
+
   /// Rete locale prima, internet poi. Restituisce il canale e se passa da
-  /// internet.
+  /// internet. Con [pcId] cerca il PC anche con mDNS.
   Future<(FrameChannel, bool)> _open(
     List<String> addresses,
     Future<Room> Function() room,
     Rendezvous? remote, {
     required bool canSuggest,
+    String? pcId,
   }) async {
     Object? lanError;
+    final found = pcId == null ? null : _finder(pcId, _discoveryTime);
     var same = true;
     try {
       same = addresses.isNotEmpty && await onSameNetwork(addresses);
@@ -182,9 +252,10 @@ class PhoneLink extends ChangeNotifier {
     // Su reti diverse, con internet attivo, non si aspettano i tempi della
     // rete locale; con internet spento la si prova comunque, perché alcune
     // reti instradano più sottoreti.
-    if (addresses.isNotEmpty && (same || remote == null)) {
+    final known = same || remote == null ? addresses : const <String>[];
+    if (known.isNotEmpty || found != null) {
       try {
-        return (await PhoneLinkClient.connect(addresses), false);
+        return (await _openLan(known, found), false);
       } on Object catch (e) {
         lanError = e;
       }
@@ -201,7 +272,8 @@ class PhoneLink extends ChangeNotifier {
     try {
       return (await remote.dial(await room()), true);
     } on Object catch (e) {
-      final m = e is LinkException ? e.message : 'servizio di collegamento non raggiungibile ($e)';
+      final m = e is LinkException ? e.message : 'servizio di collegamento non raggiungibile';
+      if (e is! LinkException) debugPrint('Collegamento via internet: $e');
       throw LinkException(lanError == null ? m : 'PC non raggiungibile sulla rete locale né via internet: $m');
     }
   }
@@ -250,9 +322,12 @@ class PhoneLink extends ChangeNotifier {
         () => Room.forPairedDevices(identity.keyPair, p.device.publicKey),
         remoteEnabled ? _rendezvous : null,
         canSuggest: remoteAvailable,
+        pcId: p.device.id,
       );
       try {
         final c = await Handshake.helloAsPhone(ch, p.device, identity);
+        // Solo dopo la stretta di mano si sa che è davvero il PC abbinato.
+        if (ch is TcpFrameChannel) _rememberAddress(ch.remote);
         _session = c;
         viaInternet = internet;
         suggestInternet = false;
@@ -266,11 +341,19 @@ class PhoneLink extends ChangeNotifier {
       lastError = e.message;
       suggestInternet = true;
     } on Object catch (e) {
-      lastError = '$e';
+      lastError = linkErrorText(e);
     } finally {
       _connecting = false;
       notifyListeners();
     }
+  }
+
+  /// Mette per primo l'indirizzo che ha funzionato.
+  void _rememberAddress(String address) {
+    final p = pc;
+    if (p == null || p.addresses.firstOrNull == address) return;
+    pc = PairedPc(p.device, [address, ...p.addresses.where((a) => a != address)].take(6).toList());
+    _save();
   }
 
   void _listen(SecureChannel c, PairingAttempt? attempt) {
@@ -285,12 +368,14 @@ class PhoneLink extends ChangeNotifier {
             break;
           case CertificateRequest() || SignRequest() || Cancel():
             if (c == _session) _requests.add(m);
+          case DocumentChunk():
+            if (c == _session) _chunks.add(m);
           default:
             break;
         }
       },
       onError: (Object e) {
-        lastError = '$e';
+        lastError = linkErrorText(e);
         _drop(c, attempt);
       },
       onDone: () => _drop(c, attempt),
@@ -329,10 +414,13 @@ class PhoneLink extends ChangeNotifier {
   }
 
   void _save() {
+    final id = identity.toJson();
+    // Il seme va nel file solo se l'archivio del sistema non funziona.
+    if (keyInSystemStore) id.remove('seed');
     _file.parent.createSync(recursive: true);
     _file.writeAsStringSync(
       jsonEncode({
-        'identity': identity.toJson(),
+        'identity': id,
         if (_internet) 'internet': true,
         if (pc != null) 'pc': pc!.toJson(),
         if (certificate != null) 'certificate': base64.encode(certificate!),
@@ -354,6 +442,7 @@ class PhoneLink extends ChangeNotifier {
     _session?.close();
     _rendezvous?.signaling.close();
     _requests.close();
+    _chunks.close();
     super.dispose();
   }
 }

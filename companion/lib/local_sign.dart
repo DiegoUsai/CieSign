@@ -11,15 +11,12 @@ class LocalDocument {
   final String name;
   final Uint8List bytes;
 
-  bool get isPdf {
-    final n = bytes.length < 1024 ? bytes.length : 1024;
-    return bytes.length > 4 && String.fromCharCodes(bytes.sublist(0, n)).contains('%PDF-');
-  }
+  /// Tipo riconosciuto dal contenuto, come nel resto dell'app: un .pdf.p7m è
+  /// una busta e non un PDF.
+  late final ContentKind kind = Unwrapper.detectKind(name, bytes);
 
-  bool get isP7m {
-    final lower = name.toLowerCase();
-    return lower.endsWith('.p7m') || lower.endsWith('.p7s');
-  }
+  bool get isPdf => kind == ContentKind.pdf;
+  bool get isP7m => kind == ContentKind.p7m;
 }
 
 /// Errore della firma sul telefono, con un messaggio già pronto per l'utente.
@@ -56,13 +53,13 @@ class LocalSigner {
 
   /// Prepara gli attributi firmati per [certificateDer]; rifiuta un certificato
   /// scaduto o non ancora valido, perché la firma nascerebbe già non valida.
-  static PreparedSignature prepare(
+  static Future<PreparedSignature> prepare(
     LocalDocument doc,
     SignFormat format,
     Uint8List certificateDer, {
     VisibleSignature? visible,
     DateTime? now,
-  }) {
+  }) async {
     final cert = Certificate.fromDer(certificateDer);
     final when = now ?? DateTime.now();
     if (when.isAfter(cert.notAfter)) {
@@ -74,18 +71,20 @@ class LocalSigner {
     if (format == SignFormat.pades) {
       if (!doc.isPdf) throw LocalSignException('La firma PAdES si applica solo ai PDF.');
       try {
-        final p = PadesPreparation.prepare(doc.bytes, cert, visible: visible, signingTime: when);
+        final p = await PadesPreparation.prepareAsync(doc.bytes, cert, visible: visible, signingTime: when);
         return PreparedSignature._(cert, p.digestToSign, p.finish);
+      } on CertifiedPdfException catch (e) {
+        throw LocalSignException('$e');
       } on PdfFormatException catch (e) {
         throw LocalSignException('PDF non supportato: ${e.message}');
       }
     }
     if (isCosign(doc, format)) {
       // Firma parallela: la busta resta una, con un firmatario in più (come sul PC).
-      final p = CadesPreparation.cosign(doc.bytes, cert, signingTime: when);
+      final p = await CadesPreparation.prepareAsync(doc.bytes, cert, signingTime: when, cosign: true);
       return PreparedSignature._(cert, p.digestToSign, p.finish);
     }
-    final p = CadesPreparation.prepare(doc.bytes, cert, signingTime: when);
+    final p = await CadesPreparation.prepareAsync(doc.bytes, cert, signingTime: when);
     return PreparedSignature._(cert, p.digestToSign, p.finish);
   }
 
@@ -101,7 +100,10 @@ class LocalSigner {
 
   /// Nome proposto per il file firmato, come sul PC.
   static String signedName(String name, SignFormat f, {bool cosign = false}) {
-    if (cosign) return name;
+    if (cosign) {
+      final m = RegExp(r'^(.*?)((?:\.[A-Za-z0-9]{1,5})?(?:\.p7m)+)$', caseSensitive: false).firstMatch(name);
+      return m == null ? '$name-firmato' : '${m[1]}-firmato${m[2]}';
+    }
     if (f == SignFormat.cades) return '$name.p7m';
     final dot = name.lastIndexOf('.');
     return dot > 0 ? '${name.substring(0, dot)}-signed${name.substring(dot)}' : '$name-signed.pdf';

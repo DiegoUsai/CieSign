@@ -1,3 +1,4 @@
+import 'package:firmami_brand/firmami_brand.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'cie_bridge.dart';
@@ -91,7 +92,7 @@ class SettingsPage extends StatelessWidget {
             ),
             const SizedBox(height: 24),
             Text('Informazioni', style: theme.textTheme.titleSmall),
-            Card(child: ListTile(leading: const Icon(Icons.info_outline), title: const Text('Firmami'), subtitle: Text('Build $buildId'))),
+            Card(child: ListTile(leading: const Icon(Icons.info_outline), title: const Text('Firmami'), subtitle: Text('Versione ${FirmamiInfo.version}, build $buildId. Tocca per informazioni e licenze'), trailing: const Icon(Icons.chevron_right), onTap: () => FirmamiInfo.showAbout(context, build: buildId))),
           ],
         ),
       ),

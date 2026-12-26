@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -29,6 +30,7 @@ import java.util.concurrent.Executors
  * - cancel: interrompe l'attesa della carta;
  * - initialLink: collegamento ciesign://pair?... con cui l'app è stata aperta;
  * - deviceName: produttore e modello del telefono, mostrati sul PC;
+ * - protectScreen: impedisce le catture dello schermo finché si vede una pagina con il PIN;
  * - vaultStatus, vaultSetEnabled, vaultSave, vaultForget, vaultUnlock: sblocco facoltativo
  *   del PIN con biometria o blocco schermo (vedi [PinVault]).
  * Invia a Flutter il metodo "link" quando un QR code di abbinamento apre l'app già avviata.
@@ -108,6 +110,11 @@ class MainActivity : FlutterFragmentActivity() {
                 val maker = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
                 val model = Build.MODEL
                 result.success(if (model.startsWith(maker, ignoreCase = true)) model else "$maker $model")
+            }
+            "protectScreen" -> {
+                if (call.argument<Boolean>("on") == true) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                result.success(null)
             }
             "vaultStatus" -> result.success(vault.status())
             "vaultSetEnabled" -> {
