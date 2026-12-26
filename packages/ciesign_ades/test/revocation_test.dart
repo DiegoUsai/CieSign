@@ -73,6 +73,62 @@ void main() {
     });
   });
 
+  group('freschezza e provenienza delle risposte', () {
+    final tardi = DateTime.now().add(const Duration(days: 365 * 30));
+
+    test('risposta OCSP vecchia: non affidabile', () {
+      final r = OcspResponse.parse(_bytes('ocsp-valido.der')).evaluate(valido, ca, now: tardi);
+      expect(r.status, RevocationStatus.unknown);
+      expect(r.message, contains('non aggiornata'));
+    });
+
+    test('risposta OCSP con una data futura: non affidabile', () {
+      final r = OcspResponse.parse(_bytes('ocsp-valido.der')).evaluate(valido, ca, now: DateTime.utc(2020));
+      expect(r.status, RevocationStatus.unknown);
+      expect(r.message, contains('futura'));
+    });
+
+    test('CRL scaduta: non affidabile', () async {
+      final r = await RevocationChecker(_FakeFetcher(ocspFails: true), clock: () => tardi).check(valido, ca);
+      expect(r.status, RevocationStatus.unknown);
+      expect(r.message, contains('scaduta'));
+    });
+
+    test('emittente non riconosciuto: nessuna richiesta senza consenso', () async {
+      CieTrust.testRoots.clear();
+      addTearDown(() => CieTrust.testRoots.add(ca));
+      final p = CadesPreparation.prepare(Uint8List.fromList('x'.codeUnits), valido);
+      final reports = CadesFile.open(p.finish(RsaPrivateKey.fromPkcs8(_bytes('valido.pk8')).signSha256(p.digestToSign))).reports;
+      final f = _FakeFetcher(ocspFails: true);
+      final checker = RevocationChecker(f);
+      final senza = await checkRevocations(reports, checker);
+      expect(senza.single.status, RevocationStatus.notChecked);
+      expect(f.crlDownloads, 0);
+      expect(needsRevocationConsent(SignatureEvaluation(reports.single, revocation: senza.single)), isTrue);
+      final con = await checkRevocations(reports, checker, unknownIssuers: true);
+      expect(con.single.status, RevocationStatus.good);
+    });
+
+    test('indirizzi della rete locale: mai contattati', () async {
+      for (final a in ['127.0.0.1', '10.1.2.3', '192.168.1.1', '172.16.0.9', '169.254.169.254', '100.64.0.1', '0.0.0.0',
+          '::1', 'fe80::1', 'fd00::1', '::ffff:192.168.1.1', '224.0.0.1']) {
+        expect(isPublicAddress(InternetAddress(a)), isFalse, reason: a);
+      }
+      for (final a in ['93.184.216.34', '2606:4700::1111']) {
+        expect(isPublicAddress(InternetAddress(a)), isTrue, reason: a);
+      }
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var hits = 0;
+      server.listen((r) => (hits++, r.response.close()));
+      final f = HttpRevocationFetcher(lookup: (_) async => [InternetAddress.loopbackIPv4]);
+      await expectLater(f.get(Uri.parse('http://127.0.0.1:${server.port}/x.crl')), throwsA(isA<HttpException>()));
+      await expectLater(f.get(Uri.parse('http://crl.prova.invalid/x.crl')), throwsA(isA<HttpException>()));
+      expect(hits, 0);
+      await server.close(force: true);
+      f.close();
+    });
+  });
+
   group('CRL', () {
     test('senza OCSP usa la CRL e la tiene in memoria', () async {
       final f = _FakeFetcher(ocspFails: true);

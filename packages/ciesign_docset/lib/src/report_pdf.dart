@@ -75,7 +75,7 @@ class VerificationReportPdf {
           cellStyle: base,
           columnWidths: const {0: pw.FixedColumnWidth(20), 1: pw.FlexColumnWidth(3), 2: pw.FlexColumnWidth(2)},
           data: [
-            for (var i = 0; i < docs.length; i++) ['${i + 1}', _t(docs[i].name), _t(overallText(docs[i].evaluations))],
+            for (var i = 0; i < docs.length; i++) ['${i + 1}', _t(docs[i].name), _t(overallText(docs[i].evaluations, error: docs[i].tree.hasUnreadableSignatures))],
           ],
         ),
       );
@@ -84,18 +84,19 @@ class VerificationReportPdf {
 
     for (var d = 0; d < docs.length; d++) {
       final r = docs[d];
-      final worst = r.evaluations.isEmpty ? null : worstOutcome(r.evaluations);
+      final error = r.tree.hasUnreadableSignatures;
+      final worst = r.evaluations.isEmpty && !error ? null : worstOutcome(r.evaluations, error: error);
       widgets
         ..add(pw.Header(level: 1, text: _t('${docs.length > 1 ? '${d + 1}. ' : ''}${r.name}')))
         ..add(
           pw.Container(
             padding: const pw.EdgeInsets.all(6),
             decoration: pw.BoxDecoration(border: pw.Border.all(color: colorOf(worst)), borderRadius: pw.BorderRadius.circular(4)),
-            child: pw.Text(_t(overallText(r.evaluations)), style: pw.TextStyle(fontSize: 11, color: colorOf(worst), fontWeight: pw.FontWeight.bold)),
+            child: pw.Text(_t(overallText(r.evaluations, error: error)), style: pw.TextStyle(fontSize: 11, color: colorOf(worst), fontWeight: pw.FontWeight.bold)),
           ),
         )
         ..add(pw.SizedBox(height: 4))
-        ..add(lines([('Impronta SHA-256', sha256.convert(r.tree.bytes).toString().toUpperCase()), ('Dimensione', '${r.tree.bytes.length} byte')]));
+        ..add(lines([('Impronta SHA-256', sha256.convert(r.tree.bytes).toString().toUpperCase()), ('Dimensione', '${r.tree.bytes.length} byte'), if (error) ('Firme non lette', r.tree.firstSignatureError!)]));
 
       final inner = r.tree.all.where((f) => f != r.tree).toList();
       if (inner.isNotEmpty) {

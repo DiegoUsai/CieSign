@@ -1,4 +1,4 @@
-// Servizio di signaling di CIE Sign (Cloudflare Worker + Durable Objects).
+// Servizio di signaling di Firmami (Cloudflare Worker + Durable Objects).
 //
 // API compatibile con il sottoinsieme del Firebase Realtime Database usato
 // da packages/ciesign_link (SignalingClient):
@@ -21,13 +21,26 @@ const json = (v, status = 200) =>
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname === "/v1/ice.json" && request.method === "GET") return ice(env);
+    if (url.pathname === "/v1/ice.json" && request.method === "GET") {
+      return (await allowed(env.ICE_PER_IP, request.headers.get("cf-connecting-ip") ?? "?")) && (await allowed(env.ICE_TOTAL, "tutti"))
+        ? ice(env)
+        : json({ error: "Too many requests" }, 429);
+    }
     const m = ROOM.exec(url.pathname);
     if (!m) return json({ error: "Permission denied" }, 401);
     const stub = env.ROOMS.get(env.ROOMS.idFromName(m[1]));
     return stub.fetch(request);
   },
 };
+
+// Le app non hanno un account, quindi chiunque conosca l'indirizzo può chiedere
+// credenziali TURN, che consumano traffico a pagamento. Due limiti, per
+// indirizzo e in totale, tengono bassa la spesa possibile (wrangler.toml).
+// Senza TURN il collegamento diretto funziona comunque.
+async function allowed(limiter, key) {
+  if (!limiter) return true;
+  return (await limiter.limit({ key })).success;
+}
 
 async function ice(env) {
   if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) return json(null);
@@ -36,7 +49,7 @@ async function ice(env) {
     {
       method: "POST",
       headers: { authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`, "content-type": "application/json" },
-      body: JSON.stringify({ ttl: 3600 }),
+      body: JSON.stringify({ ttl: 1800 }),
     },
   );
   if (!r.ok) return json(null);

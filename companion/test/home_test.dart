@@ -20,6 +20,6 @@ void main() {
     expect(find.text('Collegamento al PC'), findsOneWidget);
     expect(find.text('Sblocco del PIN'), findsOneWidget);
     expect(find.text('Prova la carta'), findsOneWidget);
-    expect(find.text('Build test'), findsOneWidget);
+    expect(find.textContaining('build test'), findsOneWidget);
   });
 }

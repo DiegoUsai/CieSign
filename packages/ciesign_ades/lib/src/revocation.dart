@@ -20,8 +20,12 @@ enum RevocationStatus {
   /// che non risponde, risposta con firma non valida). Non dice nulla sulla firma.
   unknown,
 
-  /// Controllo non richiesto (per esempio verifica senza rete).
+  /// Controllo non fatto: verifica senza rete, oppure emittente non
+  /// riconosciuto e nessuna richiesta dell'utente.
   notChecked,
+
+  /// Controllo in corso.
+  pending,
 }
 
 /// Esito del controllo di revoca con **OCSP** o **CRL**.
@@ -37,6 +41,8 @@ class RevocationReport {
   });
 
   const RevocationReport.notChecked() : this(status: RevocationStatus.notChecked);
+
+  const RevocationReport.pending() : this(status: RevocationStatus.pending);
 
   final RevocationStatus status;
 
@@ -92,9 +98,12 @@ abstract class RevocationFetcher {
 /// alla loro scadenza (nextUpdate), così una pratica con molti documenti dello
 /// stesso emittente la scarica una sola volta.
 class RevocationChecker {
-  RevocationChecker(this.fetcher);
+  RevocationChecker(this.fetcher, {DateTime Function()? clock}) : _clock = clock ?? DateTime.now;
 
   final RevocationFetcher fetcher;
+
+  /// Ora di riferimento per la freschezza delle risposte; i test la fissano.
+  final DateTime Function() _clock;
   final _crls = <Uri, Crl>{};
 
   Future<RevocationReport> check(Certificate cert, Certificate issuer) async {
@@ -140,16 +149,18 @@ class RevocationChecker {
     final nonce = Uint8List.fromList(List.generate(16, (_) => Random.secure().nextInt(256)));
     final req = OcspRequest.build(cert, issuer, nonce: nonce);
     final body = await fetcher.post(url, req, 'application/ocsp-request');
-    return OcspResponse.parse(body).evaluate(cert, issuer, url: url, nonce: nonce);
+    return OcspResponse.parse(body).evaluate(cert, issuer, url: url, nonce: nonce, now: _clock());
   }
 
   Future<RevocationReport> _crl(Certificate cert, Certificate issuer, Uri url) async {
     var crl = _crls[url];
-    if (crl == null || (crl.nextUpdate != null && crl.nextUpdate!.isBefore(DateTime.now().toUtc()))) {
+    if (crl == null || !crl.isFreshAt(_clock())) {
       crl = Crl.parse(await fetcher.get(url));
       if (!crl.isSignedBy(issuer)) throw const FormatException('firma della CRL non valida');
+      if (!crl.isFreshAt(_clock())) throw const FormatException('lista di revoca scaduta o non ancora valida');
       _crls[url] = crl;
     }
+    crl.checkScope(cert);
     final e = crl.entryFor(cert.serialNumber);
     if (e == null) {
       return RevocationReport(status: RevocationStatus.good, source: 'CRL', url: url, checkedAt: crl.thisUpdate);
@@ -163,6 +174,9 @@ class RevocationChecker {
       reason: e.reason,
     );
   }
+
+  /// Tolleranza fra l'orologio del dispositivo e quello dei servizi.
+  static const clockSkew = Duration(minutes: 5);
 
   static String _short(Object e) {
     final s = e.toString().replaceFirst(RegExp(r'^(FormatException|SocketException|HttpException|TimeoutException):\s*'), '');
@@ -229,13 +243,14 @@ class OcspResponse {
   final int status;
   final DerNode? _basic;
 
-  RevocationReport evaluate(Certificate cert, Certificate issuer, {Uri? url, Uint8List? nonce}) {
+  RevocationReport evaluate(Certificate cert, Certificate issuer, {Uri? url, Uint8List? nonce, DateTime? now}) {
+    final at = now ?? DateTime.now();
     RevocationReport unknown(String m) =>
         RevocationReport(status: RevocationStatus.unknown, source: 'OCSP', url: url, message: 'OCSP: $m');
     final b = _basic;
     if (b == null) return unknown('il servizio ha risposto con errore ($status)');
     final tbs = b[0];
-    final alg = b[1][0].asOid;
+    final alg = b[1];
     final sig = Uint8List.sublistView(b[2].content, 1);
     final certs = <Certificate>[
       if (b.length > 3 && b[3].tag == DerTag.context(0))
@@ -248,7 +263,7 @@ class OcspResponse {
       signer = issuer;
     } else {
       for (final c in certs) {
-        if (c.allowsOcspSigning && c.isSignedBy(issuer) && c.verifies(alg, tbs.raw, sig)) {
+        if (c.allowsOcspSigning && c.isValidAt(at) && c.isSignedBy(issuer) && c.verifies(alg, tbs.raw, sig)) {
           signer = c;
           break;
         }
@@ -274,6 +289,18 @@ class OcspResponse {
       if (!_sameCertId(single[0], wanted)) continue;
       final st = single[1];
       final thisUpdate = single[2].asTime;
+      // Una risposta vecchia, conservata da chi vuole nascondere una revoca,
+      // ha la firma in regola: conta solo se è ancora attuale.
+      DateTime? nextUpdate;
+      for (final n in single.children.skip(3)) {
+        if (n.tag == DerTag.context(0)) nextUpdate = n[0].asTime;
+      }
+      const skew = RevocationChecker.clockSkew;
+      if (thisUpdate.isAfter(at.add(skew)) || producedAt.isAfter(at.add(skew))) {
+        return unknown('risposta con una data futura: controlla l\'orologio del dispositivo');
+      }
+      final limit = nextUpdate ?? thisUpdate.add(const Duration(days: 1));
+      if (limit.isBefore(at.subtract(skew))) return unknown('risposta non aggiornata (valida fino al $limit)');
       switch (st.tag) {
         case 0x80:
           return RevocationReport(status: RevocationStatus.good, source: 'OCSP', url: url, checkedAt: producedAt);
@@ -349,7 +376,55 @@ class Crl {
 
   bool isSignedBy(Certificate issuer) =>
       _eq(issuerDer, issuer.subjectDer) &&
-      issuer.verifies(_root[1][0].asOid, _tbs.raw, Uint8List.sublistView(_root[2].content, 1));
+      issuer.verifies(_root[1], _tbs.raw, Uint8List.sublistView(_root[2].content, 1));
+
+  /// Vero se la lista è già valida e non ancora superata alla data [t]. Senza
+  /// nextUpdate, contrario a RFC 5280, vale per una settimana.
+  bool isFreshAt(DateTime t) {
+    const skew = RevocationChecker.clockSkew;
+    final end = nextUpdate ?? thisUpdate.add(const Duration(days: 7));
+    return !thisUpdate.isAfter(t.add(skew)) && !end.isBefore(t.subtract(skew));
+  }
+
+  /// Controlla che la lista riguardi i certificati come [cert]: una lista
+  /// parziale (delta, solo CA, solo alcuni motivi, altra partizione) che non
+  /// contiene il certificato non prova che sia ancora valido.
+  void checkScope(Certificate cert) {
+    for (var i = _o + 3; i < _tbs.length; i++) {
+      if (_tbs[i].tag != DerTag.context(0)) continue;
+      for (final ext in _tbs[i][0].children) {
+        final oid = ext[0].asOid;
+        final critical = ext.length > 2 && ext[1].content.isNotEmpty && ext[1].content[0] != 0;
+        if (oid == Oids.issuingDistributionPoint) {
+          _checkDistributionPoint(DerNode.parse(ext[ext.length - 1].content), cert);
+        } else if (critical || oid == Oids.deltaCrlIndicator) {
+          throw const FormatException('tipo di lista di revoca non supportato');
+        }
+      }
+    }
+  }
+
+  static void _checkDistributionPoint(DerNode idp, Certificate cert) {
+    final names = <String>[];
+    void collect(DerNode n) {
+      if (n.tag == 0x86) names.add(latin1.decode(n.content));
+      if (n.isConstructed) n.children.forEach(collect);
+    }
+
+    for (final f in idp.children) {
+      switch (f.tag) {
+        case 0xa0:
+          collect(f);
+        case 0x81: // solo certificati di utenti finali
+          break;
+        default:
+          if (f.content.any((b) => b != 0)) throw const FormatException('lista di revoca parziale');
+      }
+    }
+    if (names.isNotEmpty && !cert.crlUrls.any((u) => names.contains(u.toString()))) {
+      throw const FormatException('lista di revoca di un altro gruppo di certificati');
+    }
+  }
 
   CrlEntry? entryFor(BigInt serial) {
     for (var i = _o + 3; i < _tbs.length; i++) {

@@ -1,6 +1,6 @@
 # Signaling su Firebase
 
-Servizio di **signaling** del collegamento via internet di CIE Sign, sul **Firebase Realtime Database** con accesso anonimo. Le app scambiano qui solo offerta e risposta **WebRTC**, cifrate; il documento e la firma viaggiano poi sul collegamento diretto, cifrato da un capo all'altro.
+Servizio di **signaling** del collegamento via internet di Firmami, sul **Firebase Realtime Database** con accesso anonimo. Le app scambiano qui solo offerta e risposta **WebRTC**, cifrate; il documento e la firma viaggiano poi sul collegamento diretto, cifrato da un capo all'altro.
 
 ## Creazione del progetto
 

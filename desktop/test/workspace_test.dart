@@ -11,6 +11,20 @@ import 'package:flutter_test/flutter_test.dart';
 
 const _res = '../packages/ciesign_ades/test/resources';
 
+/// Certificati non revocati, senza rete.
+class _AllGood extends RevocationChecker {
+  _AllGood() : super(_NoNetwork());
+
+  @override
+  Future<RevocationReport> check(Certificate cert, Certificate issuer) async =>
+      const RevocationReport(status: RevocationStatus.good, source: 'OCSP');
+}
+
+class _NoNetwork implements RevocationFetcher {
+  @override
+  Object? noSuchMethod(Invocation i) => throw StateError('rete non prevista nei test');
+}
+
 void main() {
   test('data di riferimento in italiano', () {
     expect(parseItalianDate('07/04/2025 10:30'), DateTime(2025, 4, 7, 10, 30));
@@ -42,7 +56,7 @@ void main() {
       const MethodChannel('plugins.flutter.io/path_provider'),
       (call) async => dir.path,
     );
-    final ws = (await tester.runAsync(() => Workspace.open(dir: dir, network: false)))!;
+    final ws = (await tester.runAsync(() => Workspace.open(dir: dir, checker: _AllGood())))!;
     await tester.pumpWidget(CieSignApp(startLink: false, workspace: ws));
     await tester.runAsync(() => ws.addPaths([gara.path]));
     await tester.pump();
@@ -65,7 +79,7 @@ void main() {
 
     // Le marcature restano dopo la chiusura e il fascicolo si riprende.
     await tester.runAsync(() => ws.store.save());
-    final ws2 = (await tester.runAsync(() => Workspace.open(dir: dir, network: false)))!;
+    final ws2 = (await tester.runAsync(() => Workspace.open(dir: dir, checker: _AllGood())))!;
     expect(ws2.resumable, hasLength(2));
     await tester.runAsync(ws2.resume);
     final it = ws2.set.items.firstWhere((i) => i.name == 'offerta.zip.p7m');

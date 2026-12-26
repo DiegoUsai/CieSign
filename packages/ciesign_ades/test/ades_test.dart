@@ -187,6 +187,54 @@ void main() {
       expect(() => PadesPreparation.prepare(Uint8List.fromList([1, 2, 3]), cert), throwsA(isA<PdfFormatException>()));
     });
   });
+
+  group('testo della firma visibile', () {
+    test('Firmato da Nome Cognome il gg/mm/aaaa hh:mm, in ora locale', () {
+      final when = DateTime(2026, 12, 10, 9, 5);
+      final t = SignatureAppearanceText.cie('MARIO ROSSI', when.toUtc());
+      expect(t.layouts.first, ['Firmato da MARIO ROSSI il 10/12/2026 09:05']);
+      expect(SignatureAppearanceText.formatWhen(when), '10/12/2026 09:05');
+    });
+
+    test('la disposizione dipende dalla misura del riquadro', () {
+      final t = SignatureAppearanceText.cie('MARIO ROSSI', DateTime(2026, 12, 10, 15, 11));
+      // Riquadro largo e basso: una riga sola.
+      final wide = t.layout(260, 22);
+      expect(wide.lines, hasLength(1));
+      expect(wide.fontSize, closeTo(11, 0.01));
+      // Riquadro predefinito: due righe al corpo pieno.
+      expect(t.layout(170, 40).lines, ['Firmato da MARIO ROSSI', 'il 10/12/2026 15:11']);
+      // Nome lungo in un riquadro stretto: tre righe.
+      final long = SignatureAppearanceText.cie('MARIA ANTONIETTA DELLA ROVERE', DateTime(2026, 12, 10));
+      expect(long.layout(150, 60).lines, ['Firmato da', 'MARIA ANTONIETTA DELLA ROVERE', 'il 10/12/2026 00:00']);
+    });
+
+    test('il testo sta sempre nel riquadro (metriche Helvetica)', () {
+      final t = SignatureAppearanceText.cie('MARIA ANTONIETTA DELLA ROVERE', DateTime(2026, 12, 10));
+      for (final (w, h) in [(90.0, 30.0), (170.0, 40.0), (300.0, 30.0), (120.0, 120.0)]) {
+        final l = t.layout(w, h);
+        for (final line in l.lines) {
+          expect(SignatureAppearanceText.helveticaWidth(line) * l.fontSize, lessThanOrEqualTo(w - 8 + 1e-6));
+        }
+        expect(l.lines.length * l.fontSize * 1.25, lessThanOrEqualTo(h - 8 + 1e-6));
+      }
+      expect(SignatureAppearanceText.helveticaWidth('MARIO'), closeTo((833 + 667 + 722 + 278 + 778) / 1000, 1e-9));
+    });
+
+    test('il PDF firmato contiene il nuovo testo', () {
+      final pdf = File('test/resources/semplice.pdf').readAsBytesSync();
+      final p = PadesPreparation.prepare(
+        pdf,
+        cert,
+        visible: const VisibleSignature(pageIndex: 0, x: 72, y: 60, width: 170, height: 40),
+        signingTime: DateTime(2026, 12, 10, 15, 11),
+      );
+      final text = latin1.decode(p.preparedPdf, allowInvalid: true);
+      expect(text, contains('(Firmato da MARIO ROSSI) Tj'));
+      expect(text, contains('(il 10/12/2026 15:11) Tj'));
+      expect(text, isNot(contains('Firma elettronica avanzata')));
+    });
+  });
 }
 
 List<int> _base64Lines(Uint8List der) {

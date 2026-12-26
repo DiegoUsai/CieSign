@@ -132,13 +132,14 @@ class _PairPageState extends State<PairPage> {
     final s = '$e';
     if (e is LinkException && (s.contains('via internet') || s.contains('TURN'))) {
       return 'Il PC non risponde né sulla rete locale né via internet. Controlla che Firmami sia aperto sul PC '
-          'e che entrambi i dispositivi siano collegati a internet.\n\nDettaglio: $s';
+          'e che entrambi i dispositivi siano collegati a internet.';
     }
-    if (e is LinkException && s.startsWith('PC non raggiungibile')) {
+    if (e is LinkException && (s.startsWith('PC non raggiungibile') || s.contains('non risponde'))) {
       return 'Il PC non risponde. Controlla che telefono e PC siano sulla stessa Wi-Fi e che il firewall '
-          'di Windows consenta a Firmami di ricevere collegamenti sulle reti private.\n\nDettaglio: $s';
+          'di Windows consenta a Firmami di ricevere collegamenti sulle reti private.';
     }
-    return s;
+    debugPrint('Abbinamento: $s');
+    return linkErrorText(e);
   }
 
   Future<void> _confirm(bool ok) async {
@@ -152,7 +153,7 @@ class _PairPageState extends State<PairPage> {
       if (mounted) {
         setState(() {
           _waitingPc = false;
-          _error = '$e';
+          _error = linkErrorText(e);
         });
       }
     }

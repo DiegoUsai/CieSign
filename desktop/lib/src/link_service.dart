@@ -12,6 +12,17 @@ import 'key_store.dart';
 
 export 'key_store.dart';
 
+/// Problema di collegamento in parole semplici: il dettaglio tecnico va nel
+/// registro, non davanti a chi usa l'app.
+String linkErrorText(Object e) {
+  if (e is LinkException) return e.message;
+  debugPrint('Collegamento: $e');
+  return switch (e) {
+    SocketException() || TimeoutException() => 'Collegamento non riuscito: controlla la rete e riprova',
+    _ => 'Il collegamento con lo smartphone si è interrotto',
+  };
+}
+
 /// Stato del collegamento con lo smartphone: identità del PC, telefoni
 /// abbinati, server sulla rete locale, annuncio mDNS e sessione attiva.
 ///
@@ -41,13 +52,23 @@ class LinkService extends ChangeNotifier {
     final dir = await getApplicationSupportDirectory();
     final file = File('${dir.path}${Platform.pathSeparator}collegamento.json');
     Map<String, Object?> j = {};
-    if (file.existsSync()) j = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
-    final paired = <String, PairedDevice>{
-      for (final p in ((j['paired'] as List?) ?? const []).cast<Map<String, Object?>>())
-        PairedDevice.fromJson(p).id: PairedDevice.fromJson(p),
-    };
+    if (file.existsSync()) {
+      try {
+        j = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
+      } on Object {
+        // File danneggiato: si riparte da un nuovo abbinamento invece di non
+        // aprire più l'app.
+        j = {};
+      }
+    }
     final idJson = j['identity'] as Map<String, Object?>?;
-    final loaded = await loadIdentity(idJson, store, fallbackName: Platform.localHostname);
+    final loaded = await loadIdentity(idJson, store, seedKey: _seedKey, fallbackName: Platform.localHostname);
+    // Con un'identità nuova i telefoni abbinati non riconoscono più questo PC.
+    final paired = <String, PairedDevice>{
+      if (!loaded.isNew)
+        for (final p in ((j['paired'] as List?) ?? const []).cast<Map<String, Object?>>())
+          PairedDevice.fromJson(p).id: PairedDevice.fromJson(p),
+    };
     final config = signaling ?? SignalingConfig.fromEnvironment();
     final rv = config == null ? null : Rendezvous(SignalingClient(config), peers);
     final s = LinkService._(file, loaded.identity, paired, loaded.inSystemStore, rv, j['internet'] == true);
@@ -58,39 +79,6 @@ class LinkService extends ChangeNotifier {
       await s._listenRemote(p);
     }
     return s;
-  }
-
-  /// Recupera o crea l'identità del PC. Se trova il seme nel vecchio file
-  /// JSON lo sposta nel portachiavi; se il portachiavi non è disponibile, il
-  /// seme resta nel file e [inSystemStore] vale false.
-  @visibleForTesting
-  static Future<({DeviceIdentity identity, bool inSystemStore})> loadIdentity(
-    Map<String, Object?>? json,
-    KeyStore store, {
-    required String fallbackName,
-  }) async {
-    String? stored;
-    var storeWorks = true;
-    try {
-      stored = await store.read(_seedKey);
-    } on Object {
-      storeWorks = false;
-    }
-    final legacySeed = json?['seed'] as String?;
-    DeviceIdentity identity;
-    if (json != null && (stored != null || legacySeed != null)) {
-      identity = await DeviceIdentity.fromJson({...json, 'seed': stored ?? legacySeed});
-    } else {
-      identity = await DeviceIdentity.create(json?['name'] as String? ?? fallbackName);
-    }
-    if (storeWorks && stored == null) {
-      try {
-        await store.write(_seedKey, identity.toJson()['seed'] as String);
-      } on Object {
-        storeWorks = false;
-      }
-    }
-    return (identity: identity, inSystemStore: storeWorks);
   }
 
   /// Vero se il seme della chiave è protetto dal portachiavi di sistema.
@@ -117,7 +105,8 @@ class LinkService extends ChangeNotifier {
       await b.start();
       _broadcast = b;
     } on Object catch (e) {
-      lastError = 'Annuncio mDNS non disponibile: $e';
+      debugPrint('Annuncio mDNS non disponibile: $e');
+      lastError = 'Il PC non riesce ad annunciarsi in rete: se cambia indirizzo, abbina di nuovo il telefono.';
     }
   }
 
@@ -177,7 +166,7 @@ class LinkService extends ChangeNotifier {
             _server?.accept(ch);
           },
           onError: (Object e) {
-            remoteError = '$e';
+            remoteError = linkErrorText(e);
             notifyListeners();
           },
         );
@@ -211,7 +200,7 @@ class LinkService extends ChangeNotifier {
     final server = await PcLinkServer.start(identity, lookup: (id) => _paired[id]);
     _server = server;
     server.errors.listen((e) {
-      lastError = '$e';
+      lastError = linkErrorText(e);
       notifyListeners();
     });
     server.sessions.listen(_onSession);
@@ -227,7 +216,7 @@ class LinkService extends ChangeNotifier {
     c.messages.listen(
       (m) => _onMessage(c, m),
       onError: (Object e) {
-        lastError = '$e';
+        lastError = linkErrorText(e);
         _drop(c);
       },
       onDone: () => _drop(c),
@@ -333,10 +322,36 @@ class LinkService extends ChangeNotifier {
     LinkMessage m,
     bool Function(LinkMessage) match, {
     Duration timeout = const Duration(seconds: 30),
+    DateTime Function()? deadline,
+    Future<void>? cancelled,
   }) async {
-    final reply = _incoming.stream.where((e) => e.$1 == c && match(e.$2)).map((e) => e.$2).first;
-    await c.send(m);
-    return reply.timeout(timeout, onTimeout: () => throw TimeoutException('Lo smartphone non ha risposto in tempo'));
+    final done = Completer<LinkMessage>();
+    final started = DateTime.now();
+    // La scadenza può spostarsi mentre si aspetta, quando lo smartphone
+    // chiede di vedere il documento: la si ricontrolla ogni secondo.
+    void check() {
+      if (done.isCompleted) return;
+      if (_active != c) {
+        done.completeError(const LinkException('Lo smartphone si è scollegato'));
+      } else if (DateTime.now().isAfter(deadline?.call() ?? started.add(timeout))) {
+        done.completeError(const LinkException('Lo smartphone non ha risposto in tempo'));
+      }
+    }
+
+    final sub = _incoming.stream.listen((e) {
+      if (!done.isCompleted && e.$1 == c && match(e.$2)) done.complete(e.$2);
+    });
+    final timer = Timer.periodic(const Duration(seconds: 1), (_) => check());
+    cancelled?.then((_) {
+      if (!done.isCompleted) done.completeError(const LinkException('Firma annullata'));
+    });
+    try {
+      await c.send(m);
+      return await done.future;
+    } finally {
+      timer.cancel();
+      await sub.cancel();
+    }
   }
 
   /// Messaggi non gestiti qui, per esempio le richieste del documento (UC10).

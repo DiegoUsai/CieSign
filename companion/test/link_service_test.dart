@@ -139,4 +139,78 @@ void main() {
     await expectLater(plain.startPairing(o), throwsA(isNot(isA<InternetSuggested>())));
     plain.dispose();
   });
+
+  /// Abbina [phone] al PC simulato e chiude la sessione.
+  Future<void> pairWith(PhoneLink phone) async {
+    final o = offer();
+    final pcSession = server.sessions.first;
+    final attempt = await phone.startPairing(PairingOffer.parse(o.toUri().toString()));
+    final pc = await pcSession;
+    await pc.send(const PairConfirm(true));
+    expect(await attempt.confirm(true), isTrue);
+    paired[pc.peerId] = PairedDevice(id: pc.peerId, name: pc.peerName, publicKey: pc.peerPublicKey, pairedAt: DateTime.now());
+    phone.dispose();
+    await pc.close();
+  }
+
+  test('il seme della chiave sta nell\'archivio del telefono e non nel file', () async {
+    final store = MemoryKeyStore();
+    final phone = await PhoneLink.open(dir, deviceName: 'Telefono di prova', keyStore: store);
+    expect(phone.keyInSystemStore, isTrue);
+    expect(store.values, hasLength(1));
+    final saved = File('${dir.path}/collegamento.json');
+    expect(saved.readAsStringSync(), isNot(contains('seed')));
+    await pairWith(phone);
+
+    // File ripristinato da un backup su un altro telefono: senza la chiave non
+    // vale più nulla e l'abbinamento va rifatto.
+    final other = await PhoneLink.open(dir, deviceName: 'Altro telefono', keyStore: MemoryKeyStore());
+    expect(other.state, LinkState.notPaired);
+    expect(other.identity.id, isNot(phone.identity.id));
+    other.dispose();
+  });
+
+  test('un file di collegamento danneggiato non blocca l\'app', () async {
+    File('${dir.path}/collegamento.json').writeAsStringSync('{"identity": [');
+    final phone = await PhoneLink.open(dir, deviceName: 'Telefono di prova');
+    expect(phone.state, LinkState.notPaired);
+    phone.dispose();
+  });
+
+  test('PC con un indirizzo nuovo: il telefono lo ritrova e lo ricorda', () async {
+    await pairWith(await PhoneLink.open(dir, deviceName: 'Telefono di prova'));
+    // Il PC riparte su un altro indirizzo.
+    await server.close();
+    server = await PcLinkServer.start(pcId, lookup: (id) => paired[id], port: 0);
+    final now = '127.0.0.1:${server.port}';
+
+    // Un altro dispositivo imita l'annuncio: la stretta di mano non riesce.
+    final fake = await PcLinkServer.start(await DeviceIdentity.create('IMPOSTORE'), lookup: (id) => paired[id], port: 0);
+    final fooled = await PhoneLink.open(
+      dir,
+      deviceName: 'Telefono di prova',
+      finder: (_, _) async => ['127.0.0.1:${fake.port}'],
+    );
+    await fooled.connect();
+    expect(fooled.state, LinkState.disconnected);
+    expect(fooled.pc!.addresses, isNot(contains('127.0.0.1:${fake.port}')), reason: 'indirizzo non autenticato');
+    fooled.dispose();
+    await fake.close();
+
+    String? asked;
+    final phone = await PhoneLink.open(
+      dir,
+      deviceName: 'Telefono di prova',
+      finder: (id, _) async {
+        asked = id;
+        return [now];
+      },
+    );
+    await phone.connect();
+    expect(asked, pcId.id);
+    expect(phone.state, LinkState.connected);
+    expect(phone.pc!.addresses.first, now);
+    expect(File('${dir.path}/collegamento.json').readAsStringSync(), contains(now));
+    phone.dispose();
+  });
 }

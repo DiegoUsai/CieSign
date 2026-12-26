@@ -1,5 +1,5 @@
-# Collaudo del modulo CIE e build dell'APK di prova dell'app companion Android.
-name: Prototipo Android
+# Collaudo del modulo CIE e build dell'APK dell'app per telefono Android.
+name: App Android
 
 on:
   push:
@@ -7,17 +7,23 @@ on:
   pull_request:
   workflow_dispatch:
 
+# I job leggono il codice e basta: nessuno può scrivere sul repository.
+permissions:
+  contents: read
+
 jobs:
   modulo-cie:
     name: Test del modulo CIE (JVM)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "21"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: "8.14.3"
       - name: Test
@@ -25,7 +31,7 @@ jobs:
         run: gradle test
       - name: Report dei test
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: report-test-modulo-cie
           path: cie-core/build/reports/tests/test
@@ -37,8 +43,10 @@ jobs:
     name: Test del dialogo con la CIE (Dart)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
           flutter-version: "3.50.1"
@@ -55,12 +63,14 @@ jobs:
     runs-on: ubuntu-latest
     needs: [modulo-cie, dialogo-cie-dart]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "21"
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
           channel: stable
           flutter-version: "3.50.1"
@@ -71,19 +81,43 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
-      # Stessa chiave di debug a ogni build, così il nuovo APK si installa sopra il
-      # precedente senza disinstallarlo e l'abbinamento con il PC non si perde.
-      - name: Chiave di debug stabile
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: android-debug-keystore-v1
-      - name: Build APK debug
+      # La chiave di rilascio sta solo nei secrets del repository, che le pull
+      # request dai fork non vedono. Senza secrets si produce un APK di debug,
+      # firmato con una chiave nuova a ogni build: per installarlo va tolto
+      # quello precedente. Vedi companion/README.md.
+      - name: Chiave di rilascio
+        id: chiave
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FIRMAMI_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            umask 077
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/firmami.jks"
+            echo "tipo=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "tipo=debug" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build APK
         working-directory: companion
         # Servizio di signaling per il collegamento via internet: variabili del
         # repository (Settings > Secrets and variables > Actions > Variables).
-        run: flutter build apk --debug --build-number=${{ github.run_number }} --dart-define=BUILD_ID=build-${{ github.run_number }} --dart-define=CIESIGN_SIGNALING_URL=${{ vars.CIESIGN_SIGNALING_URL }} --dart-define=CIESIGN_FIREBASE_API_KEY=${{ vars.CIESIGN_FIREBASE_API_KEY }}
-      - uses: actions/upload-artifact@v4
+        env:
+          TIPO: ${{ steps.chiave.outputs.tipo }}
+          FIRMAMI_KEYSTORE: ${{ steps.chiave.outputs.tipo == 'release' && format('{0}/firmami.jks', runner.temp) || '' }}
+          FIRMAMI_KEYSTORE_PASSWORD: ${{ secrets.FIRMAMI_KEYSTORE_PASSWORD }}
+          FIRMAMI_KEY_ALIAS: ${{ secrets.FIRMAMI_KEY_ALIAS }}
+          FIRMAMI_KEY_PASSWORD: ${{ secrets.FIRMAMI_KEY_PASSWORD }}
+          SIGNALING_URL: ${{ vars.CIESIGN_SIGNALING_URL }}
+          FIREBASE_API_KEY: ${{ vars.CIESIGN_FIREBASE_API_KEY }}
+        run: |
+          flutter build apk "--$TIPO" --build-number="$GITHUB_RUN_NUMBER" \
+            --dart-define=BUILD_ID="build-$GITHUB_RUN_NUMBER" \
+            --dart-define=CIESIGN_SIGNALING_URL="$SIGNALING_URL" \
+            --dart-define=CIESIGN_FIREBASE_API_KEY="$FIREBASE_API_KEY"
+      - name: Cancella la chiave
+        if: always()
+        run: rm -f "$RUNNER_TEMP/firmami.jks"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: cie-sign-companion-debug-apk
-          path: companion/build/app/outputs/flutter-apk/app-debug.apk
+          name: firmami-android-${{ steps.chiave.outputs.tipo }}
+          path: companion/build/app/outputs/flutter-apk/app-${{ steps.chiave.outputs.tipo }}.apk

@@ -59,6 +59,7 @@ class _DocumentPageState extends State<DocumentPage> {
 
   /// Firma staccata (.p7s) verificata su un documento scelto dall'utente.
   List<SignatureReport>? _detachedReports;
+  List<RevocationReport>? _detachedRevocations;
   String? _detachedName;
 
   final _pdf = rx.PdfViewerController();
@@ -72,7 +73,7 @@ class _DocumentPageState extends State<DocumentPage> {
   @override
   void initState() {
     super.initState();
-    _format = Unwrapper.detectKind(item.name, root.bytes) == ContentKind.pdf ? SignFormat.pades : SignFormat.cades;
+    _format = root.kind == ContentKind.pdf ? SignFormat.pades : SignFormat.cades;
     _useTestSigner = widget.link?.activeSession == null;
   }
 
@@ -93,22 +94,36 @@ class _DocumentPageState extends State<DocumentPage> {
     _pdf.goToPage(pageNumber: n.clamp(1, _pageCount), anchor: rx.PdfPageAnchor.top);
   }
 
-  bool get _isDetached => root.kind == ContentKind.p7m && root.children.isEmpty && (root.signatureError?.contains('staccata') ?? false);
+  bool get _isDetached => root.detached;
 
   /// Firma staccata (.p7s): serve il documento originale per verificarla.
   Future<void> _pickDetachedContent() async {
     final f = await openFile();
     if (f == null) return;
-    final content = await File(f.path).readAsBytes();
-    setState(() {
-      try {
-        _detachedReports = CadesFile.open(root.bytes, detachedContent: content).reports;
+    try {
+      final content = await File(f.path).readAsBytes();
+      final reports = CadesFile.open(root.bytes, detachedContent: content).reports;
+      if (!mounted) return;
+      setState(() {
+        _detachedReports = reports;
+        _detachedRevocations = null;
         _detachedName = f.name;
         _status = null;
-      } on Object catch (e) {
-        _status = 'Verifica non riuscita: $e';
-      }
-    });
+      });
+      await _checkDetached();
+    } on FileSystemException catch (e) {
+      if (mounted) setState(() => _status = readErrorText(e));
+    } on Object {
+      if (mounted) setState(() => _status = 'La firma non si riesce a leggere.');
+    }
+  }
+
+  Future<void> _checkDetached({bool unknownIssuers = false}) async {
+    final reports = _detachedReports, checker = ws.set.checker;
+    if (reports == null || checker == null) return;
+    if (unknownIssuers) setState(() => _detachedRevocations = null);
+    final r = await checkRevocations(reports, checker, unknownIssuers: unknownIssuers);
+    if (mounted && identical(reports, _detachedReports)) setState(() => _detachedRevocations = r);
   }
 
   /// La firma di prova si usa solo in modalità sviluppatore.
@@ -178,43 +193,80 @@ class _DocumentPageState extends State<DocumentPage> {
       _busy = true;
       _status = null;
     });
+    final signer = _signing = _signer;
     try {
-      final wf = SignWorkflow(_signer, link: _test ? null : widget.link);
+      final wf = SignWorkflow(signer, link: _test ? null : widget.link);
       final r = await wf.run(
         _opened,
         _format,
         visible: _format == SignFormat.pades && _visible ? _box : null,
-        onStatus: (s) => setState(() => _status = s),
+        onStatus: (s) {
+          if (mounted) setState(() => _status = s);
+        },
       );
-      final src = File(item.source.id);
-      final loc = await getSaveLocation(suggestedName: r.suggestedName, initialDirectory: src.parent.path);
-      if (loc == null) {
-        setState(() => _status = 'Firma completata ma non salvata.');
-        return;
-      }
-      await File(loc.path).writeAsBytes(r.bytes, flush: true);
-      if (!mounted) return;
-      setState(() => _status = 'Documento firmato da ${r.holder} e salvato in ${loc.path}.');
-      await ws.signed(
-        item,
-        loc.path,
-        fingerprintOut: sha256.convert(r.bytes).toString(),
-        format: _format == SignFormat.pades ? 'PAdES' : 'CAdES',
+      ws.unsaved[item.source.id] = UnsavedSignature(
+        bytes: r.bytes,
+        name: r.suggestedName,
         holder: r.holder,
-        test: _test,
+        format: _format == SignFormat.pades ? 'PAdES' : 'CAdES',
+        test: signer.isTest,
       );
+      if (mounted) await _saveSigned();
     } on Object catch (e) {
-      if (mounted) setState(() => _status = 'Firma non riuscita: $e');
+      if (mounted) setState(() => _status = 'Firma non riuscita: ${_errorText(e)}');
     } finally {
+      _signing = null;
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  /// Firma in corso, per poterla annullare.
+  CardSigner? _signing;
+
+  static String _errorText(Object e) => switch (e) {
+    SignFailure() || LinkException() || PdfFormatException() || CertifiedPdfException() => '$e',
+    FileSystemException() => 'il file non si riesce a leggere o a scrivere.',
+    _ => 'si è verificato un problema imprevisto, il documento non è cambiato. Riprova.',
+  };
+
+  /// Salva il documento appena firmato. Se l'utente annulla o il disco
+  /// rifiuta, la firma resta pronta e si può riprovare senza PIN né carta.
+  Future<void> _saveSigned() async {
+    final s = ws.unsaved[item.source.id];
+    if (s == null) return;
+    final loc = await getSaveLocation(suggestedName: s.name, initialDirectory: File(item.source.id).parent.path);
+    if (loc == null) {
+      if (mounted) setState(() => _status = 'Documento firmato ma non ancora salvato.');
+      return;
+    }
+    try {
+      await File(loc.path).writeAsBytes(s.bytes, flush: true);
+    } on FileSystemException {
+      if (mounted) setState(() => _status = 'Non si riesce a scrivere in ${loc.path}: scegli un\'altra cartella.');
+      return;
+    }
+    ws.unsaved.remove(item.source.id);
+    if (mounted) setState(() => _status = 'Documento firmato da ${s.holder} e salvato in ${loc.path}.');
+    await ws.signed(
+      item,
+      loc.path,
+      fingerprintOut: sha256.convert(s.bytes).toString(),
+      format: s.format,
+      holder: s.holder,
+      test: s.test,
+    );
   }
 
   Future<void> _saveCopy(ContainedFile f) async {
     final loc = await getSaveLocation(suggestedName: f.name, initialDirectory: File(item.source.id).parent.path);
     if (loc == null) return;
-    await File(loc.path).writeAsBytes(f.bytes, flush: true);
-    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Salvato in ${loc.path}')));
+    var text = 'Salvato in ${loc.path}';
+    try {
+      await File(loc.path).writeAsBytes(f.bytes, flush: true);
+    } on FileSystemException {
+      text = 'Non si riesce a scrivere in ${loc.path}.';
+    }
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
   Future<void> _openFile(ContainedFile f) async {
@@ -228,7 +280,7 @@ class _DocumentPageState extends State<DocumentPage> {
       try {
         await ws.openExternal(item, f);
       } on Object catch (e) {
-        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Impossibile aprire il file: $e')));
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e is ExecutableFileException ? '$e' : 'Nessun programma riesce ad aprire questo file.')));
       }
     }
   }
@@ -441,13 +493,6 @@ class _DocumentPageState extends State<DocumentPage> {
     );
   }
 
-  static const _previewLines = [
-    'Firmato con CIE da',
-    'Nome Cognome',
-    'il gg/mm/aaaa alle hh:mm',
-    'Firma elettronica avanzata',
-  ];
-
   /// La rotellina sopra il riquadro va comunque al visualizzatore.
   void _forwardWheel(PointerSignalEvent e) =>
       GestureBinding.instance.pointerSignalResolver.register(e, _pdf.handlePointerSignalEvent);
@@ -519,7 +564,7 @@ class _DocumentPageState extends State<DocumentPage> {
             child: SignatureBoxEditor(
               rect: r,
               scale: scale,
-              lines: _previewLines,
+              text: SignatureAppearanceText.preview,
               onChanged: (delta, corner) => _editBox(size, delta, corner),
               onPointerSignal: _forwardWheel,
             ),
@@ -552,7 +597,16 @@ class _DocumentPageState extends State<DocumentPage> {
   Widget _sidePanel(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final evals = _detachedReports != null
-        ? [for (final r in _detachedReports!) SignatureEvaluation(r, at: ws.reference)]
+        ? [
+            for (var i = 0; i < _detachedReports!.length; i++)
+              SignatureEvaluation(
+                _detachedReports![i],
+                at: ws.reference,
+                revocation:
+                    _detachedRevocations?[i] ??
+                    (ws.set.checker == null ? const RevocationReport.notChecked() : const RevocationReport.pending()),
+              ),
+          ]
         : item.evaluationsAt(ws.reference);
     final marks = ws.set.marksOf(item);
     return ListView(
@@ -581,13 +635,26 @@ class _DocumentPageState extends State<DocumentPage> {
           ),
         ] else ...[
           if (_detachedName != null) Text('Firma staccata verificata sul documento $_detachedName.', style: t.bodySmall),
-          if (root.signatureError != null && !_isDetached)
-            Padding(padding: const EdgeInsets.only(bottom: 8), child: Text(root.signatureError!, style: t.bodySmall)),
           VerificationPanel(
             evaluations: evals,
             documentName: item.name,
             reference: ws.reference,
-            checkingRevocation: item.checkingRevocation,
+            checkingRevocation: _detachedReports == null
+                ? item.checkingRevocation
+                : ws.set.checker != null && _detachedRevocations == null,
+            signatureError: _detachedReports == null ? root.firstSignatureError : null,
+            onCheckRevocation: ws.set.checker == null || !evals.any(needsRevocationConsent)
+                ? null
+                : _detachedReports == null
+                ? () => ws.set.checkRevocationsNow(item)
+                : () => _checkDetached(unknownIssuers: true),
+            onShowSigned: _detachedReports != null
+                ? null
+                : (e) {
+                    for (final (f, r) in root.allSignatures) {
+                      if (identical(r, e.report)) ws.viewSignedVersion(f, r);
+                    }
+                  },
           ),
         ],
         if (root.all.length > 1) ...[const Divider(height: 32), _contents(context)],
@@ -769,7 +836,21 @@ class _DocumentPageState extends State<DocumentPage> {
             : const Icon(Icons.draw_outlined),
         label: Text(_busy ? 'Firma in corso…' : (_cosign ? 'Aggiungi la firma' : 'Firma')),
       ),
-      if (_status != null) ...[const SizedBox(height: 12), Text(_status!, style: t.bodyMedium)],
+      if (_busy && !_test)
+        TextButton(key: const ValueKey('annulla-firma'), onPressed: () => _signing?.cancel(), child: const Text('Annulla')),
+      if (ws.unsaved.containsKey(item.source.id) && !_busy) ...[
+        const SizedBox(height: 8),
+        FilledButton.tonalIcon(
+          key: const ValueKey('salva-firmato'),
+          onPressed: _saveSigned,
+          icon: const Icon(Icons.save_outlined),
+          label: const Text('Salva il documento firmato'),
+        ),
+      ],
+      if (_status != null) ...[
+        const SizedBox(height: 12),
+        Semantics(liveRegion: true, child: Text(_status!, style: t.bodyMedium)),
+      ],
       const SizedBox(height: 24),
       Text(
         'La firma con CIE è una firma elettronica avanzata (FEA): vale per la maggior parte degli usi '

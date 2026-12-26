@@ -1,10 +1,10 @@
 import 'dart:convert';
-import 'dart:io' show ZLibDecoder;
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
 import 'der.dart';
+import 'limits.dart';
 import 'oids.dart';
 import 'pdf/pdf_document.dart';
 import 'pdf/pdf_objects.dart';
@@ -37,6 +37,7 @@ class ContainedFile {
     this.origin = ContainedOrigin.document,
     this.signatures = const [],
     this.signatureError,
+    this.detached = false,
     this.children = const [],
     this.note,
   });
@@ -58,6 +59,9 @@ class ContainedFile {
 
   /// Messaggio se le firme non si sono potute leggere.
   final String? signatureError;
+
+  /// Firma staccata (.p7s): per verificarla serve il documento originale.
+  final bool detached;
 
   final List<ContainedFile> children;
 
@@ -92,6 +96,18 @@ class ContainedFile {
     return f;
   }
 
+  /// Vero se qui o in un file contenuto ci sono firme non leggibili: il
+  /// documento non va presentato come privo di firme.
+  bool get hasUnreadableSignatures => all.any((f) => f.signatureError != null);
+
+  /// Primo messaggio di errore sulle firme, con il nome del file se è interno.
+  String? get firstSignatureError {
+    for (final f in all) {
+      if (f.signatureError != null) return f == this ? f.signatureError : '${f.name}: ${f.signatureError}';
+    }
+    return null;
+  }
+
   /// Firme di tutti i livelli, dalla busta esterna verso l'interno.
   List<(ContainedFile, SignatureReport)> get allSignatures => [
     for (final f in all)
@@ -117,7 +133,8 @@ enum ContainedOrigin {
 /// (anche annidate e in Base64), archivi zip e allegati dei PDF. Limiti di
 /// profondità e dimensione proteggono da file costruiti per bloccare l'app.
 class Unwrapper {
-  Unwrapper({this.maxDepth = 6, this.maxTotalBytes = 512 * 1024 * 1024, this.maxEntries = 2000, this.verifyPdf = true});
+  Unwrapper({this.maxDepth = 6, int? maxTotalBytes, this.maxEntries = 2000, this.verifyPdf = true})
+    : maxTotalBytes = maxTotalBytes ?? Limits.extractedBytes;
 
   final int maxDepth;
   final int maxTotalBytes;
@@ -130,6 +147,12 @@ class Unwrapper {
   var _entries = 0;
 
   static ContainedFile open(String name, Uint8List bytes) => Unwrapper()._open(name, name, bytes, ContainedOrigin.document, 0);
+
+  /// Come [open], fuori dall'isolate dell'interfaccia per i file grandi.
+  static Future<ContainedFile> openAsync(String name, Uint8List bytes) => runHeavy(bytes.length, () => open(name, bytes));
+
+  /// Come [open], con i limiti di questa istanza.
+  ContainedFile openRoot(String name, Uint8List bytes) => _open(name, name, bytes, ContainedOrigin.document, 0);
 
   ContainedFile _open(String path, String name, Uint8List bytes, ContainedOrigin origin, int depth) {
     _entries++;
@@ -154,6 +177,7 @@ class Unwrapper {
     try {
       final cades = CadesFile.open(der);
       final inner = cades.content!;
+      _total += inner.length;
       final innerName = name.toLowerCase().endsWith('.p7m') ? _stripOne(name) : CadesFile.unwrappedName(name);
       final child = _open('$path/$innerName', innerName, inner, ContainedOrigin.p7m, depth + 1);
       return ContainedFile(path: path, name: name, bytes: raw, kind: ContentKind.p7m, origin: origin, signatures: cades.reports, children: [child]);
@@ -164,7 +188,8 @@ class Unwrapper {
         bytes: raw,
         kind: ContentKind.p7m,
         origin: origin,
-        signatureError: 'Busta non leggibile: $e',
+        detached: e is DetachedSignatureException,
+        signatureError: e is DetachedSignatureException ? e.message : 'La busta di firma è danneggiata o non è leggibile',
       );
     }
   }
@@ -190,13 +215,19 @@ class Unwrapper {
           note = 'Archivio troppo grande: elenco troncato';
           break;
         }
-        final data = e.read();
+        final Uint8List data;
+        try {
+          data = e.read(maxBytes: maxTotalBytes - _total);
+        } on SizeLimitException {
+          note = 'Archivio troppo grande: elenco troncato';
+          break;
+        }
         _total += data.length;
         final short = e.name.split('/').last;
         children.add(_open('$path/${e.name}', short.isEmpty ? e.name : short, data, ContainedOrigin.zip, depth + 1));
       }
-    } on Object catch (e) {
-      note = 'Archivio non leggibile: $e';
+    } on Object {
+      note = 'Archivio danneggiato: alcuni file non sono leggibili';
     }
     return ContainedFile(path: path, name: name, bytes: bytes, kind: ContentKind.zip, origin: origin, children: children, note: note);
   }
@@ -208,18 +239,24 @@ class Unwrapper {
     if (verifyPdf) {
       try {
         sigs = PadesVerifier.verify(bytes);
-      } on Object catch (e) {
-        sigError = 'Firme del PDF non leggibili: $e';
+      } on PdfFormatException catch (e) {
+        sigError = e.message;
+      } on Object {
+        sigError = 'Le firme del PDF non sono leggibili';
       }
     }
+    String? note;
     try {
-      for (final (n, data) in pdfAttachments(bytes)) {
-        if (_total + data.length > maxTotalBytes || _entries >= maxEntries) break;
+      for (final (n, data) in pdfAttachments(bytes, maxBytes: maxTotalBytes - _total)) {
+        if (_total + data.length > maxTotalBytes || _entries >= maxEntries || depth >= maxDepth) break;
         _total += data.length;
         children.add(_open('$path/allegati/$n', n, data, ContainedOrigin.pdfAttachment, depth + 1));
       }
+    } on SizeLimitException {
+      note = 'Il PDF ha allegati troppo grandi, che non sono stati estratti';
     } on Object {
-      // Allegati illeggibili: il PDF resta visibile.
+      // Di solito un PDF cifrato o danneggiato, già segnalato sopra.
+      if (sigError == null) note = 'Il PDF ha allegati che non si riescono a leggere';
     }
     return ContainedFile(
       path: path,
@@ -230,6 +267,7 @@ class Unwrapper {
       signatures: sigs,
       signatureError: sigError,
       children: children,
+      note: note,
     );
   }
 
@@ -244,6 +282,9 @@ class Unwrapper {
     }
 
     final lower = name.toLowerCase();
+    // Prima la busta di firma: un .pdf.p7m contiene "%PDF-" nei primi byte e
+    // cercare per primo l'inizio di un PDF farebbe sparire la firma.
+    if (_isSignedData(b) || _startsLikeSignedData(b)) return ContentKind.p7m;
     if (_findPdfHeader(b)) return ContentKind.pdf;
     if (at(0, const [0x50, 0x4b, 0x03, 0x04]) || at(0, const [0x50, 0x4b, 0x05, 0x06])) {
       // Anche .docx, .xlsx, .odt sono zip: si aprono con l'app di sistema.
@@ -252,9 +293,9 @@ class Unwrapper {
     if (at(0, const [0xff, 0xd8, 0xff]) || at(0, const [0x89, 0x50, 0x4e, 0x47]) || at(0, const [0x47, 0x49, 0x46, 0x38])) {
       return ContentKind.image;
     }
-    if ((b.isNotEmpty && b[0] == 0x30) || lower.endsWith('.p7m') || lower.endsWith('.p7s')) {
-      if (p7mDer(b) != null) return ContentKind.p7m;
-    }
+    // Un .p7m che non si riconosce è una busta danneggiata, non un documento
+    // senza firme.
+    if (p7mDer(b) != null || lower.endsWith('.p7m') || lower.endsWith('.p7s')) return ContentKind.p7m;
     if (lower.endsWith('.xml') || at(0, '<?xml'.codeUnits)) return ContentKind.xml;
     if (RegExp(r'\.(txt|csv|json|md)$').hasMatch(lower)) return ContentKind.text;
     return ContentKind.other;
@@ -283,6 +324,19 @@ class Unwrapper {
     }
   }
 
+  /// Vero se il file comincia come una busta di firma, anche quando il resto è
+  /// troncato o danneggiato: SEQUENCE seguita dall'OID signedData.
+  static bool _startsLikeSignedData(Uint8List b) {
+    const oid = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
+    if (b.length < 24 || b[0] != 0x30) return false;
+    final at = b[1] <= 0x80 ? 2 : 2 + (b[1] & 0x7f);
+    if (at + oid.length > b.length) return false;
+    for (var i = 0; i < oid.length; i++) {
+      if (b[at + i] != oid[i]) return false;
+    }
+    return true;
+  }
+
   static bool _isSignedData(Uint8List b) {
     if (b.length < 16 || b[0] != 0x30) return false;
     try {
@@ -295,7 +349,8 @@ class Unwrapper {
 
   /// Allegati incorporati di un PDF: l'albero /EmbeddedFiles del catalogo e
   /// le annotazioni FileAttachment delle pagine.
-  static List<(String, Uint8List)> pdfAttachments(Uint8List pdf) {
+  static List<(String, Uint8List)> pdfAttachments(Uint8List pdf, {int? maxBytes}) {
+    var left = maxBytes ?? Limits.extractedBytes;
     final doc = PdfDocument.parse(pdf);
     final out = <(String, Uint8List)>[];
     final seen = <String>{};
@@ -316,7 +371,9 @@ class Unwrapper {
         unique = '($i) $n';
       }
       seen.add(unique);
-      out.add((unique, PdfDocument.decodeStream(s)));
+      final data = PdfDocument.decodeStream(s, maxBytes: left);
+      left -= data.length;
+      out.add((unique, data));
     }
 
     void walkNames(PdfObject? node, int depth) {
@@ -409,7 +466,10 @@ class ZipEntry {
 
   bool get isDirectory => name.endsWith('/');
 
-  Uint8List read() {
+  /// Contenuto della voce, al massimo [maxBytes] byte: la misura scritta
+  /// nell'archivio ([uncompressedSize]) può essere falsa.
+  Uint8List read({int? maxBytes}) {
+    final max = maxBytes ?? Limits.extractedBytes;
     final bd = ByteData.sublistView(_zip);
     if (bd.getUint32(_localOffset, Endian.little) != 0x04034b50) throw const FormatException('voce dell\'archivio danneggiata');
     final nlen = bd.getUint16(_localOffset + 26, Endian.little);
@@ -417,8 +477,8 @@ class ZipEntry {
     final start = _localOffset + 30 + nlen + xlen;
     final data = Uint8List.sublistView(_zip, start, start + compressedSize);
     return switch (method) {
-      0 => Uint8List.fromList(data),
-      8 => Uint8List.fromList(ZLibDecoder(raw: true).convert(data)),
+      0 => data.length > max ? throw const SizeLimitException() : Uint8List.fromList(data),
+      8 => boundedInflate(data, max: max, raw: true),
       _ => throw FormatException('metodo di compressione $method non supportato'),
     };
   }

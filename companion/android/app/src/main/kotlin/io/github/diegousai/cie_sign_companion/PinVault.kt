@@ -29,8 +29,8 @@ import javax.crypto.spec.GCMParameterSpec
  * lo digita di nuovo.
  *
  * I file stanno in noBackupFilesDir, quindi non finiscono nei backup del telefono.
- * Il PIN in chiaro esiste solo per il tempo della sessione con la carta e non arriva
- * mai al codice Flutter quando lo si sblocca.
+ * Dopo lo sblocco il PIN in chiaro passa al codice Dart, che dialoga con la carta (come
+ * quello digitato), e resta in memoria solo per il tempo della sessione.
  */
 class PinVault(private val activity: FragmentActivity) {
 

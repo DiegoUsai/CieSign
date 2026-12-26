@@ -4,32 +4,63 @@ import 'dart:io';
 import 'package:ciesign_ades/ciesign_ades.dart';
 import 'package:ciesign_docset/ciesign_docset.dart';
 import 'package:crypto/crypto.dart';
+import 'package:firmami_brand/firmami_brand.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
+
+/// Apre [f] con un'altra app del telefono, se non è un programma. Restituisce
+/// un messaggio se non riesce, altrimenti null.
+Future<String?> openWithOtherApp(ContainedFile f, {ExternalFiles? temporary}) async {
+  try {
+    final out = await (temporary ?? ExternalFiles(await getTemporaryDirectory())).write(f);
+    final r = await OpenFilex.open(out.path);
+    return switch (r.type) {
+      ResultType.done => null,
+      ResultType.noAppToOpen => 'Nessuna app del telefono sa aprire questo file.',
+      _ => 'Il telefono non riesce ad aprire questo file.',
+    };
+  } on ExecutableFileException catch (e) {
+    return '$e';
+  } on FileSystemException {
+    return 'Il telefono non riesce a salvare una copia temporanea del file: forse lo spazio è finito.';
+  }
+}
+
+/// Mostra la versione di un PDF coperta da una firma, senza le aggiunte fatte
+/// dopo. Nullo se non si riesce a ricostruire.
+ContainedFile? signedVersionOf(ContainedFile f, SignatureReport report) {
+  final v = PadesVerifier.signedVersion(f.bytes, report);
+  return v == null ? null : ContainedFile(path: '${f.path} (versione firmata)', name: f.name, bytes: v, kind: ContentKind.pdf, origin: f.origin);
+}
 
 /// Stato di lavoro dell'app mobile: il fascicolo dei documenti aperti e
 /// l'archivio delle marcature (visto, verificato, firmato) e dei Recenti.
 /// Usa gli stessi pacchetti dell'app desktop (ciesign_docset, ciesign_ades),
 /// così le due app si comportano allo stesso modo.
 class MobileWorkspace extends ChangeNotifier {
-  MobileWorkspace._(this.store, this.set, this._dir) {
+  MobileWorkspace._(this.store, this.set, this._dir, this.temporary) {
     _sub = set.changes.listen((_) => notifyListeners());
     _storeSub = store.changes.listen((_) => notifyListeners());
   }
 
   /// [dir] serve ai test; di norma è la cartella dati dell'app. Senza
   /// [network] la revoca dei certificati non viene controllata.
-  static Future<MobileWorkspace> open({Directory? dir, bool network = true}) async {
+  static Future<MobileWorkspace> open({Directory? dir, bool network = true, RevocationChecker? checker}) async {
     final base = dir ?? await getApplicationSupportDirectory();
     final store = await MarkStore.open(File('${base.path}/firmami-archivio.json'));
-    final checker = network ? RevocationChecker(HttpRevocationFetcher()) : null;
-    return MobileWorkspace._(store, DocumentSet(store: store, checker: checker), base);
+    checker ??= network ? RevocationChecker(HttpRevocationFetcher()) : null;
+    final external = ExternalFiles(dir ?? await getTemporaryDirectory());
+    unawaited(external.clean());
+    return MobileWorkspace._(store, DocumentSet(store: store, checker: checker), base, external);
   }
 
   final MarkStore store;
   final DocumentSet set;
   final Directory _dir;
+
+  /// Copie temporanee aperte con altre app, cancellate all'avvio.
+  final ExternalFiles temporary;
   late final StreamSubscription<void> _sub;
   late final StreamSubscription<void> _storeSub;
 
@@ -55,28 +86,41 @@ class MobileWorkspace extends ChangeNotifier {
 
   /// Copia i file scelti nella cartella dell'app (quelli del selettore di sistema
   /// possono sparire) e li mette nel fascicolo, al posto di quello precedente.
-  Future<void> openFiles(List<({String name, Future<List<int>> Function() read})> files) async {
+  /// Restituisce i nomi dei file che non si riescono a leggere.
+  Future<List<String>> openFiles(List<({String name, Future<List<int>> Function() read})> files) async {
     final folder = Directory('${_dir.path}/fascicolo');
     await folder.create(recursive: true);
     final paths = <String>[];
+    final unreadable = <String>[];
     for (final f in files) {
-      final bytes = await f.read();
-      final safe = f.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+      final List<int> bytes;
+      try {
+        bytes = await f.read();
+      } on Object {
+        unreadable.add(f.name);
+        continue;
+      }
+      final safe = ExternalFiles.safeName(f.name);
       var out = File('${folder.path}/$safe');
       // Stesso nome ma contenuto diverso: si aggiunge un numero.
-      for (var n = 2; out.existsSync() && out.lengthSync() != bytes.length; n++) {
+      for (var n = 2; out.existsSync() && !await _same(out, bytes); n++) {
         final dot = safe.lastIndexOf('.');
         out = File('${folder.path}/${dot > 0 ? '${safe.substring(0, dot)} ($n)${safe.substring(dot)}' : '$safe ($n)'}');
       }
-      await out.writeAsBytes(bytes, flush: true);
+      if (!out.existsSync()) await out.writeAsBytes(bytes, flush: true);
       paths.add(out.path);
     }
+    if (paths.isEmpty) return unreadable;
     set.clear();
     set.add(paths.map(FileSource.new));
     unawaited(set.fingerprintAll());
     if (set.items.isNotEmpty) await set.select(0);
     notifyListeners();
+    return unreadable;
   }
+
+  static Future<bool> _same(File f, List<int> bytes) async =>
+      await f.length() == bytes.length && sha256.convert(await f.readAsBytes()) == sha256.convert(bytes);
 
   Future<void> select(int index) async {
     await set.select(index);
@@ -98,17 +142,9 @@ class MobileWorkspace extends ChangeNotifier {
 
   /// Apre [f] con un'altra app del telefono ("Apri con") e lo segna come visualizzato.
   Future<String?> openExternal(DocItem item, ContainedFile f) async {
-    final tmp = await getTemporaryDirectory();
-    final dir = Directory('${tmp.path}/firmami/${f.fingerprint.substring(0, 12)}');
-    await dir.create(recursive: true);
-    final out = File('${dir.path}/${f.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')}');
-    await out.writeAsBytes(f.bytes, flush: true);
-    final r = await OpenFilex.open(out.path);
-    if (r.type == ResultType.done) {
-      set.markFileViewed(item, f, external: true);
-      return null;
-    }
-    return r.type == ResultType.noAppToOpen ? 'Nessuna app del telefono sa aprire questo file.' : r.message;
+    final err = await openWithOtherApp(f, temporary: temporary);
+    if (err == null) set.markFileViewed(item, f, external: true);
+    return err;
   }
 
   set reference(DateTime? r) {
@@ -163,7 +199,7 @@ class MobileWorkspace extends ChangeNotifier {
       if (t == null) continue;
       docs.add(ReportDocument(name: it.name, tree: t, evaluations: it.evaluationsAt(reference), marks: set.marksOf(it)));
     }
-    final pdf = await VerificationReportPdf.build(docs, reference: reference);
+    final pdf = await VerificationReportPdf.build(docs, reference: reference, appVersion: FirmamiInfo.version);
     final tmp = await getTemporaryDirectory();
     final now = DateTime.now();
     String two(int v) => v.toString().padLeft(2, '0');

@@ -1,5 +1,5 @@
 name: ciesign_link
-description: Protocollo di CIE Sign tra PC e smartphone (abbinamento con QR e codice di sei cifre, canale cifrato, messaggi di firma).
+description: Protocollo di Firmami tra PC e smartphone (abbinamento con QR e codice di sei cifre, canale cifrato, messaggi di firma).
 version: 0.1.0
 publish_to: none
 

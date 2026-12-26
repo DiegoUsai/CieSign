@@ -18,6 +18,9 @@ class TcpFrameChannel implements FrameChannel {
   static const maxFrame = 1 << 20;
 
   final Socket socket;
+
+  /// Indirizzo e porta dell'altro capo, da riusare la prossima volta.
+  late final String remote = '${socket.remoteAddress.address}:${socket.remotePort}';
   final _frames = StreamController<Uint8List>();
   final _buf = BytesBuilder(copy: false);
 
@@ -122,7 +125,27 @@ class PcLinkServer {
     );
   }
 
-  Future<void> _onSocket(Socket s) => accept(TcpFrameChannel(s));
+  /// Strette di mano aperte insieme: un dispositivo della rete che apre
+  /// connessioni senza presentarsi non deve esaurire la memoria del PC né
+  /// tenere fuori il telefono abbinato.
+  static const maxPending = 16, maxPendingPerHost = 4;
+  final _pending = <String, int>{};
+
+  Future<void> _onSocket(Socket s) async {
+    final host = s.remoteAddress.address;
+    final mine = _pending[host] ?? 0;
+    if (mine >= maxPendingPerHost || _pending.values.fold(0, (a, b) => a + b) >= maxPending) {
+      s.destroy();
+      return;
+    }
+    _pending[host] = mine + 1;
+    try {
+      await accept(TcpFrameChannel(s));
+    } finally {
+      final left = _pending[host]! - 1;
+      left == 0 ? _pending.remove(host) : _pending[host] = left;
+    }
+  }
 
   /// Stretta di mano su un canale arrivato da un altro trasporto, per
   /// esempio WebRTC via internet: la sessione finisce in [sessions] come
@@ -130,9 +153,10 @@ class PcLinkServer {
   Future<void> accept(FrameChannel ch) async {
     try {
       final c = await Handshake.acceptAsPc(ch, identity, lookup: lookup, pending: pendingOffer);
+      if (_sessions.isClosed) return await ch.close();
       _sessions.add(c);
     } on Object catch (e) {
-      _errors.add(e);
+      if (!_errors.isClosed) _errors.add(e);
       await ch.close();
     }
   }
@@ -161,7 +185,11 @@ class PhoneLinkClient {
         last = e;
       }
     }
-    throw LinkException('PC non raggiungibile sulla rete locale ($last)');
+    throw LinkException(
+      last is SocketException || last == null
+          ? 'Il PC non risponde sulla rete locale'
+          : 'L\'indirizzo del PC non è valido',
+    );
   }
 }
 

@@ -14,9 +14,9 @@ void main() {
   final cert = Certificate.fromDer(certDer);
   final valid = cert.notBefore.add(const Duration(days: 1));
 
-  test('firma PAdES visibile sul telefono, integra alla verifica', () {
+  test('firma PAdES visibile sul telefono, integra alla verifica', () async {
     final doc = LocalDocument('contratto.pdf', _res('semplice.pdf'));
-    final p = LocalSigner.prepare(
+    final p = await LocalSigner.prepare(
       doc,
       SignFormat.pades,
       certDer,
@@ -29,23 +29,23 @@ void main() {
     expect(reports.single.isIntact, isTrue);
   });
 
-  test('firma CAdES di un file qualsiasi, con il documento sbustabile', () {
+  test('firma CAdES di un file qualsiasi, con il documento sbustabile', () async {
     final content = Uint8List.fromList('testo da firmare'.codeUnits);
-    final p = LocalSigner.prepare(LocalDocument('nota.txt', content), SignFormat.cades, certDer, now: valid);
+    final p = await LocalSigner.prepare(LocalDocument('nota.txt', content), SignFormat.cades, certDer, now: valid);
     final out = p.finish(key.signSha256(p.digestToSign));
     final f = CadesFile.open(out);
     expect(f.content, content);
     expect(f.reports.single.isIntact, isTrue);
   });
 
-  test('su un .p7m la firma si aggiunge alla busta (firma parallela)', () {
+  test('su un .p7m la firma si aggiunge alla busta (firma parallela)', () async {
     final content = Uint8List.fromList('offerta'.codeUnits);
-    final first = LocalSigner.prepare(LocalDocument('offerta.txt', content), SignFormat.cades, certDer, now: valid);
+    final first = await LocalSigner.prepare(LocalDocument('offerta.txt', content), SignFormat.cades, certDer, now: valid);
     final p7m = first.finish(key.signSha256(first.digestToSign));
     final doc = LocalDocument('offerta.txt.p7m', p7m);
     expect(LocalSigner.isCosign(doc, SignFormat.cades), isTrue);
-    expect(LocalSigner.signedName(doc.name, SignFormat.cades, cosign: true), 'offerta.txt.p7m');
-    final second = LocalSigner.prepare(doc, SignFormat.cades, certDer, now: valid);
+    expect(LocalSigner.signedName(doc.name, SignFormat.cades, cosign: true), 'offerta-firmato.txt.p7m');
+    final second = await LocalSigner.prepare(doc, SignFormat.cades, certDer, now: valid);
     final out = second.finish(key.signSha256(second.digestToSign));
     final f = CadesFile.open(out);
     expect(f.content, content);
@@ -61,9 +61,9 @@ void main() {
     );
   });
 
-  test('una firma di un\'altra chiave viene respinta', () {
+  test('una firma di un\'altra chiave viene respinta', () async {
     final content = Uint8List.fromList([1, 2, 3]);
-    final p = LocalSigner.prepare(LocalDocument('a.bin', content), SignFormat.cades, certDer, now: valid);
+    final p = await LocalSigner.prepare(LocalDocument('a.bin', content), SignFormat.cades, certDer, now: valid);
     expect(() => p.finish(Uint8List(256)), throwsA(isA<LocalSignException>()));
   });
 

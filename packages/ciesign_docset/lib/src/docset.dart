@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:ciesign_ades/ciesign_ades.dart';
+import 'package:ciesign_ades/ciesign_ades.dart' hide needsRevocationConsent;
+import 'package:ciesign_ades/ciesign_ades.dart' as ades show needsRevocationConsent;
 import 'package:crypto/crypto.dart';
 
 import 'marks.dart';
@@ -43,6 +44,16 @@ class MemorySource implements DocumentSource {
   Future<Uint8List> read() async => bytes;
 }
 
+/// Errore di lettura di un file in parole semplici: percorsi e codici del
+/// sistema operativo non aiutano chi usa l'app.
+String readErrorText(Object e) => switch (e) {
+  PathNotFoundException() => 'Il file non c\'è più: è stato spostato, rinominato o cancellato',
+  PathAccessException() => 'Non hai il permesso di leggere questo file',
+  FileSystemException() => 'Il file non si riesce a leggere: controlla che sia ancora raggiungibile',
+  OutOfMemoryError() => 'Il file è troppo grande per questo dispositivo',
+  _ => 'Il file non si riesce ad aprire',
+};
+
 enum DocStatus { pending, loading, ready, error }
 
 /// Un documento del fascicolo, con il suo contenuto estratto e l'esito della
@@ -63,6 +74,13 @@ class DocItem {
   /// Revoca di ciascuna firma di [ContainedFile.allSignatures], stesso ordine.
   List<RevocationReport>? revocations;
   bool checkingRevocation = false;
+
+  /// Firme presenti ma non leggibili, a qualunque livello.
+  bool get hasUnreadableSignatures => tree?.hasUnreadableSignatures ?? false;
+
+  /// Vero se per qualche firma il controllo di revoca aspetta un consenso.
+  bool get needsRevocationConsent =>
+      !checkingRevocation && revocations != null && evaluationsAt(null).any((e) => ades.needsRevocationConsent(e));
 
   /// Ultimo esito calcolato, che resta anche dopo [DocumentSet.unload].
   Outcome? outcome;
@@ -90,7 +108,10 @@ class DocItem {
           at: at,
           pades: sigs[i].$1.kind == ContentKind.pdf,
           where: where(sigs[i].$1),
-          revocation: revocations != null && i < revocations!.length ? revocations![i] : const RevocationReport.notChecked(),
+          revocation: revocations != null && i < revocations!.length ? revocations![i]
+              : checkingRevocation
+              ? const RevocationReport.pending()
+              : const RevocationReport.notChecked(),
         ),
     ];
   }
@@ -111,6 +132,9 @@ class DocumentSet {
   final int keepLoaded;
 
   final List<DocItem> items = [];
+
+  /// Caricamenti in corso: chi chiede lo stesso documento aspetta il primo.
+  final _loading = <DocItem, Future<void>>{};
   DateTime? _reference;
   int _selected = -1;
   final _recent = <DocItem>[];
@@ -150,8 +174,9 @@ class DocumentSet {
     if (idx < 0) return;
     items.removeAt(idx);
     _recent.remove(item);
-    if (_selected >= items.length) _selected = items.length - 1;
-    if (idx < _selected) _selected--;
+    // Togliendo un documento che sta prima, quello selezionato scala di un
+    // posto; togliendo il selezionato resta scelto quello che segue.
+    if (idx < _selected || _selected >= items.length) _selected--;
     _persist();
   }
 
@@ -185,8 +210,12 @@ class DocumentSet {
   /// Legge, sbusta e verifica il documento; poi controlla la revoca in
   /// background e aggiorna l'esito. La marcatura "verificato" si registra a
   /// verifica completata.
-  Future<void> load(DocItem item, {bool revocation = true}) async {
-    if (item.status == DocStatus.loading) return;
+  Future<void> load(DocItem item, {bool revocation = true}) =>
+      _loading[item] ??= _load(item, revocation).whenComplete(() {
+        _loading.remove(item);
+      });
+
+  Future<void> _load(DocItem item, bool revocation) async {
     if (item.tree != null) {
       _touch(item);
       return;
@@ -197,26 +226,44 @@ class DocumentSet {
     try {
       final bytes = await item.source.read();
       item.fingerprint = sha256.convert(bytes).toString();
-      item.tree = Unwrapper.open(item.source.name, bytes);
+      item.tree = await Unwrapper.openAsync(item.source.name, bytes);
       item.status = DocStatus.ready;
       _touch(item);
-      _recordVerification(item, revocationPending: revocation && checker != null);
+      item.checkingRevocation = revocation && checker != null && item.tree!.allSignatures.isNotEmpty;
+      _recordVerification(item);
     } on Object catch (e) {
       item.status = DocStatus.error;
-      item.error = '$e';
+      item.error = readErrorText(e);
       _notify();
       return;
     }
-    if (revocation && checker != null && item.tree!.allSignatures.isNotEmpty) {
-      item.checkingRevocation = true;
-      _notify();
-      try {
-        item.revocations = await checkRevocations([for (final s in item.tree!.allSignatures) s.$2], checker!);
-      } finally {
-        item.checkingRevocation = false;
-      }
-      _recordVerification(item);
+    if (item.checkingRevocation) await _checkRevocations(item);
+  }
+
+  /// Controlla la revoca anche per gli emittenti non riconosciuti, quando
+  /// l'utente lo chiede: gli indirizzi li sceglie chi ha creato il documento.
+  Future<void> checkRevocationsNow(DocItem item) async {
+    if (checker == null || item.tree == null || item.checkingRevocation) return;
+    item.checkingRevocation = true;
+    item.revocations = null;
+    _recordVerification(item);
+    await _checkRevocations(item, unknownIssuers: true);
+  }
+
+  Future<void> _checkRevocations(DocItem item, {bool unknownIssuers = false}) async {
+    final tree = item.tree!;
+    try {
+      final r = await checkRevocations([for (final s in tree.allSignatures) s.$2], checker!, unknownIssuers: unknownIssuers);
+      item.revocations = r;
+    } finally {
+      item.checkingRevocation = false;
     }
+    // Nel frattempo il contenuto può essere stato liberato: l'esito si
+    // registra lo stesso, ma non si tiene il documento in memoria.
+    final gone = item.tree == null;
+    if (gone) item.tree = tree;
+    _recordVerification(item);
+    if (gone) item.tree = null;
   }
 
   /// Calcola l'impronta dei documenti che non ce l'hanno ancora, così
@@ -230,7 +277,7 @@ class DocumentSet {
         _notify();
       } on Object catch (e) {
         it.status = DocStatus.error;
-        it.error = '$e';
+        it.error = readErrorText(e);
         _notify();
       }
     }
@@ -239,7 +286,7 @@ class DocumentSet {
   /// Verifica in sequenza tutti i documenti non ancora verificati, liberando
   /// la memoria di quelli non selezionati. [onProgress] riceve fatti e totale.
   Future<void> verifyAll({void Function(int done, int total)? onProgress}) async {
-    final todo = items.where((i) => i.outcome == null && i.status != DocStatus.error).toList();
+    final todo = items.where((i) => i.summary == null && i.status != DocStatus.error).toList();
     for (var k = 0; k < todo.length; k++) {
       final it = todo[k];
       if (!items.contains(it)) continue;
@@ -267,12 +314,13 @@ class DocumentSet {
     }
   }
 
-  void _recordVerification(DocItem item, {bool revocationPending = false}) {
+  void _recordVerification(DocItem item) {
     final evals = item.evaluationsAt(_reference);
     item.signatureCount = evals.length;
-    item.outcome = evals.isEmpty ? null : worstOutcome(evals);
-    item.summary = overallText(evals);
-    if (!revocationPending && item.fingerprint != null) {
+    final error = item.hasUnreadableSignatures;
+    item.outcome = evals.isEmpty && !error ? null : worstOutcome(evals, error: error);
+    item.summary = overallText(evals, error: error);
+    if (!item.checkingRevocation && item.fingerprint != null) {
       store.markVerified(
         item.fingerprint!,
         name: item.name,

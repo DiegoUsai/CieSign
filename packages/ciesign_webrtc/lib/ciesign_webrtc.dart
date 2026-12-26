@@ -1,4 +1,4 @@
-/// Collegamento via internet di CIE Sign con **WebRTC**: un data channel
+/// Collegamento via internet di Firmami con **WebRTC**: un data channel
 /// diretto tra PC e smartphone, aperto dopo aver scambiato offerta e risposta
 /// nel servizio di signaling ([Rendezvous] di `ciesign_link`).
 ///

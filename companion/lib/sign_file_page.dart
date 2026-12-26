@@ -15,7 +15,14 @@ import 'pin_unlock.dart';
 /// Firma di un documento sul telefono, senza PC (UC11): scelta del file,
 /// formato, posizione della firma visibile, PIN e CIE.
 class SignFilePage extends StatefulWidget {
-  const SignFilePage({super.key, required this.bridge, required this.store, this.onCertificate, this.initial, this.onSigned});
+  const SignFilePage({
+    super.key,
+    required this.bridge,
+    required this.store,
+    this.onCertificate,
+    this.initial,
+    this.onSigned,
+  });
 
   final CieBridge bridge;
   final SignedStore store;
@@ -41,7 +48,7 @@ class _SignFilePageState extends State<SignFilePage> {
   int _existingSignatures = 0;
   String? _hint;
 
-  static const _boxW = 200.0, _boxH = 64.0;
+  static const _boxW = 170.0, _boxH = 40.0;
 
   @override
   void initState() {
@@ -55,14 +62,21 @@ class _SignFilePageState extends State<SignFilePage> {
     _hint = null;
     _format = d.isPdf && !d.isP7m ? SignFormat.pades : SignFormat.cades;
     _existingSignatures = 0;
+    if (d.isP7m || d.isPdf) _countSignatures(d);
+  }
+
+  /// Conteggio solo informativo, fuori dall'isolate dell'interfaccia: un file
+  /// illeggibile si firma lo stesso in CAdES.
+  Future<void> _countSignatures(LocalDocument d) async {
+    final bytes = d.bytes, p7m = d.isP7m;
     try {
-      if (d.isP7m) {
-        _existingSignatures = CadesFile.open(d.bytes).reports.length;
-      } else if (d.isPdf) {
-        _existingSignatures = PadesVerifier.verify(d.bytes).length;
-      }
+      final n = await runHeavy(
+        bytes.length,
+        () => p7m ? CadesFile.open(bytes).reports.length : PadesVerifier.verify(bytes).length,
+      );
+      if (mounted && _doc == d) setState(() => _existingSignatures = n);
     } on Object {
-      // Il conteggio è solo informativo: un file illeggibile si firma lo stesso in CAdES.
+      // Nessun conteggio.
     }
   }
 
@@ -158,18 +172,32 @@ class _SignFilePageState extends State<SignFilePage> {
                     color: const Color(0x220066CC),
                     border: Border.all(color: const Color(0xFF0066CC), width: 1.5),
                   ),
-                  padding: EdgeInsets.all(3 * scale),
-                  child: FittedBox(
-                    alignment: Alignment.topLeft,
-                    child: Text(
-                      'Firmato con CIE da\nNome Cognome\nil gg/mm/aaaa alle hh:mm\nFirma elettronica avanzata',
-                      style: TextStyle(fontSize: 10, color: Colors.grey.shade900, height: 1.25),
-                    ),
+                  padding: EdgeInsets.all(SignatureAppearanceText.padding * scale),
+                  alignment: Alignment.topLeft,
+                  // Stesse righe e stesso corpo del PDF firmato (calcolo nel pacchetto condiviso).
+                  child: Builder(
+                    builder: (context) {
+                      final layout = SignatureAppearanceText.preview.layout(box.width, box.height);
+                      return ClipRect(
+                        child: Text(
+                          layout.lines.join('\n'),
+                          softWrap: false,
+                          overflow: TextOverflow.clip,
+                          style: TextStyle(
+                            fontFamily: 'Helvetica',
+                            fontFamilyFallback: const ['Arial', 'Liberation Sans', 'Roboto'],
+                            fontSize: layout.fontSize * scale,
+                            color: Colors.grey.shade900,
+                            height: SignatureAppearanceText.lineHeight,
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ),
             ),
-            // Cestino nell'angolo in alto a destra (proposta A scelta da Diego).
+            // Cestino nell'angolo in alto a destra (proposta A).
             Positioned(
               right: 0,
               top: 0,
@@ -196,19 +224,22 @@ class _SignFilePageState extends State<SignFilePage> {
             Positioned(
               right: _pad - 11,
               bottom: _pad - 11,
-              child: GestureDetector(
-                key: const Key('maniglia-firma'),
-                behavior: HitTestBehavior.opaque,
-                onPanUpdate: (d) => _resizeBox(page, scale, d.delta),
-                child: Padding(
-                  padding: const EdgeInsets.all(4),
-                  child: Container(
-                    width: 18,
-                    height: 18,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF0066CC),
-                      border: Border.all(color: Colors.white, width: 2),
-                      borderRadius: BorderRadius.circular(3),
+              child: Semantics(
+                label: 'Ridimensiona il riquadro della firma',
+                child: GestureDetector(
+                  key: const Key('maniglia-firma'),
+                  behavior: HitTestBehavior.opaque,
+                  onPanUpdate: (d) => _resizeBox(page, scale, d.delta),
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Container(
+                      width: 18,
+                      height: 18,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0066CC),
+                        border: Border.all(color: Colors.white, width: 2),
+                        borderRadius: BorderRadius.circular(3),
+                      ),
                     ),
                   ),
                 ),
@@ -218,6 +249,33 @@ class _SignFilePageState extends State<SignFilePage> {
         ),
       ),
     ];
+  }
+
+  /// Salva la firma appena ottenuta. Se manca spazio lascia riprovare: la
+  /// firma è già costata PIN e carta.
+  Future<File?> _save(String name, Uint8List bytes) async {
+    while (true) {
+      try {
+        return await widget.store.save(name, bytes);
+      } on FileSystemException {
+        if (!mounted) return null;
+        final again = await showDialog<bool>(
+          context: context,
+          barrierDismissible: false,
+          builder: (c) => AlertDialog(
+            title: const Text('Documento firmato ma non salvato'),
+            content: const Text(
+              'Il telefono non riesce a salvare il file: forse lo spazio è finito. Libera spazio e riprova.',
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Rinuncia')),
+              FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Riprova')),
+            ],
+          ),
+        );
+        if (again != true) return null;
+      }
+    }
   }
 
   Future<void> _sign() async {
@@ -231,23 +289,21 @@ class _SignFilePageState extends State<SignFilePage> {
       isScrollControlled: true,
       isDismissible: false,
       enableDrag: false,
-      builder: (_) => _CieSheet(
-        bridge: widget.bridge,
-        doc: doc,
-        format: _format,
-        visible: _placing ? _box : null,
-      ),
+      builder: (_) => _CieSheet(bridge: widget.bridge, doc: doc, format: _format, visible: _placing ? _box : null),
     );
     if (out == null || !mounted) return;
     widget.onCertificate?.call(out.certificate);
-    final file = await widget.store.save(
+    final file = await _save(
       LocalSigner.signedName(doc.name, _format, cosign: LocalSigner.isCosign(doc, _format)),
       out.bytes,
     );
+    if (file == null) return;
     await widget.onSigned?.call(file, out.bytes, out.holder, _format);
     if (!mounted) return;
     await Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => SignedPage(file: file, holder: out.holder)),
+      MaterialPageRoute(
+        builder: (_) => SignedPage(file: file, holder: out.holder),
+      ),
     );
   }
 
@@ -259,12 +315,11 @@ class _SignFilePageState extends State<SignFilePage> {
       appBar: AppBar(
         title: Text(doc?.name ?? 'Apri un documento', maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
-          if (doc != null) IconButton(tooltip: 'Scegli un altro file', onPressed: _pick, icon: const Icon(Icons.folder_open)),
+          if (doc != null)
+            IconButton(tooltip: 'Scegli un altro file', onPressed: _pick, icon: const Icon(Icons.folder_open)),
         ],
       ),
-      body: SafeArea(
-        child: doc == null ? _empty(theme) : _withDocument(doc, theme),
-      ),
+      body: SafeArea(child: doc == null ? _empty(theme) : _withDocument(doc, theme)),
     );
   }
 
@@ -323,8 +378,8 @@ class _SignFilePageState extends State<SignFilePage> {
                     !_visible
                         ? 'La firma non comparirà nella pagina.'
                         : _box == null
-                            ? 'Tocca la pagina dove vuoi il riquadro.'
-                            : 'Pagina ${_box!.pageIndex + 1}. Trascinalo per spostarlo, usa la maniglia per ridimensionarlo o il cestino per toglierlo.',
+                        ? 'Tocca la pagina dove vuoi il riquadro.'
+                        : 'Pagina ${_box!.pageIndex + 1}. Trascinalo per spostarlo, usa la maniglia per ridimensionarlo o il cestino per toglierlo.',
                   ),
                   value: _visible,
                   onChanged: (v) => setState(() => _visible = v),
@@ -425,9 +480,11 @@ class _CieSheetState extends State<_CieSheet> with PinUnlockMixin {
   Future<void> _start() async {
     final nfc = await widget.bridge.nfcStatus();
     if (!nfc.available || !nfc.enabled) {
-      setState(() => _error = !nfc.available
-          ? 'Questo telefono non ha l\'NFC: non può leggere la CIE.'
-          : 'L\'NFC è disattivato: attivalo nelle impostazioni e riprova.');
+      setState(
+        () => _error = !nfc.available
+            ? 'Questo telefono non ha l\'NFC: non può leggere la CIE.'
+            : 'L\'NFC è disattivato: attivalo nelle impostazioni e riprova.',
+      );
       return;
     }
     setState(() {
@@ -440,7 +497,7 @@ class _CieSheetState extends State<_CieSheet> with PinUnlockMixin {
       final r = await widget.bridge.startWithPreparation(
         pin: takePin(),
         prepare: (cert) async {
-          prepared = LocalSigner.prepare(widget.doc, widget.format, cert, visible: widget.visible);
+          prepared = await LocalSigner.prepare(widget.doc, widget.format, cert, visible: widget.visible);
           return prepared!.digestToSign;
         },
       );
@@ -466,9 +523,10 @@ class _CieSheetState extends State<_CieSheet> with PinUnlockMixin {
   }
 
   String _errorText(CieError e) => switch (e.code) {
-    'WRONG_PIN' => e.remainingAttempts == 1
-        ? 'PIN errato. Resta un solo tentativo: un altro errore blocca la carta.'
-        : 'PIN errato. Tentativi rimasti: ${e.remainingAttempts ?? '?'}.',
+    'WRONG_PIN' =>
+      e.remainingAttempts == 1
+          ? 'PIN errato. Resta un solo tentativo: un altro errore blocca la carta.'
+          : 'PIN errato. Tentativi rimasti: ${e.remainingAttempts ?? '?'}.',
     'PIN_BLOCKED' => 'Il PIN è bloccato. Si sblocca con il PUK tramite l\'app CieID o il Software CIE.',
     'TAG_LOST' => 'La carta si è allontanata: tienila ferma e riprova.',
     'CANCELLED' => 'Operazione annullata.',
@@ -517,10 +575,7 @@ class _CieSheetState extends State<_CieSheet> with PinUnlockMixin {
             ),
           ],
           const SizedBox(height: 8),
-          Text(
-            pinFootnote,
-            style: theme.textTheme.bodySmall,
-          ),
+          Text(pinFootnote, style: theme.textTheme.bodySmall),
         ],
       ),
     );
@@ -546,11 +601,13 @@ class SignedPage extends StatelessWidget {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            Row(children: [
-              const Icon(Icons.verified, color: Colors.green, size: 32),
-              const SizedBox(width: 12),
-              Expanded(child: Text(_name, style: theme.textTheme.titleMedium)),
-            ]),
+            Row(
+              children: [
+                const Icon(Icons.verified, color: Colors.green, size: 32),
+                const SizedBox(width: 12),
+                Expanded(child: Text(_name, style: theme.textTheme.titleMedium)),
+              ],
+            ),
             const SizedBox(height: 8),
             if (holder != null) Text('Firmato con la CIE di $holder.'),
             const Text('Una copia resta nell\'elenco dei documenti firmati di questa app.'),
@@ -573,8 +630,12 @@ class SignedFileActions extends StatelessWidget {
 
   String get _mime => _name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/pkcs7-mime';
 
-  Future<void> _share() =>
-      SharePlus.instance.share(ShareParams(files: [XFile(file.path, mimeType: _mime)], subject: _name));
+  Future<void> _share() => SharePlus.instance.share(
+    ShareParams(
+      files: [XFile(file.path, mimeType: _mime)],
+      subject: _name,
+    ),
+  );
 
   Future<void> _saveAs(BuildContext context) async {
     final messenger = ScaffoldMessenger.of(context);

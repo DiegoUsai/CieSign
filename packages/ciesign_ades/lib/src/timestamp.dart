@@ -1,7 +1,6 @@
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
-
+import 'algorithms.dart';
 import 'cms.dart';
 import 'der.dart';
 import 'oids.dart';
@@ -32,10 +31,15 @@ class TimestampInfo {
   /// confronta con [covered], i dati che la marca dovrebbe coprire: il valore
   /// della firma per una marca di firma, i byte del ByteRange per una
   /// DocTimeStamp.
-  factory TimestampInfo.parse(Uint8List token, Uint8List covered) {
+  factory TimestampInfo.parse(Uint8List token, Uint8List covered) =>
+      TimestampInfo.parseWith(token, (alg) => alg.convert(covered));
+
+  /// Come [TimestampInfo.parse], con l'impronta dei dati marcati calcolata
+  /// da [digestOf]: evita di copiare in memoria i documenti grandi.
+  factory TimestampInfo.parseWith(Uint8List token, Uint8List Function(DigestAlgorithm) digestOf) {
     final cms = CmsSignedData.parse(token);
     final tst = cms.content;
-    if (tst == null) throw const FormatException('Marca temporale senza TSTInfo');
+    if (tst == null || cms.contentType != Oids.tstInfo) throw const FormatException('Marca temporale senza TSTInfo');
     final info = DerNode.parse(tst);
     var i = 1; // version
     final policy = info[i++].asOid;
@@ -50,17 +54,17 @@ class TimestampInfo {
         tsaField = _generalName(info[i][0]);
       }
     }
-    final expected = _digest(alg, covered);
+    final imprintAlg = DigestAlgorithm.fromOid(alg);
+    final expected = imprintAlg == null ? null : digestOf(imprintAlg);
     final signer = cms.signers.isEmpty ? null : cms.signers.first;
     SignatureIntegrity integrity;
     if (signer == null) {
       integrity = SignatureIntegrity.certificateMissing;
     } else {
       try {
-        integrity = signer.checkIntegrity(Uint8List.fromList(sha256.convert(tst).bytes));
+        integrity = signer.checkIntegrity((a) => a.convert(tst));
       } on Object {
-        // Chiave della TSA non RSA o algoritmo non gestito dal motore.
-        integrity = SignatureIntegrity.unsupportedAlgorithm;
+        integrity = SignatureIntegrity.unreadable;
       }
     }
     final cert = signer?.certificate;
@@ -97,17 +101,6 @@ class TimestampInfo {
   final BigInt serialNumber;
 
   bool get isValid => imprintMatches && integrity == SignatureIntegrity.valid;
-
-  static Uint8List? _digest(String oid, Uint8List data) {
-    final h = switch (oid) {
-      Oids.sha256 => sha256,
-      Oids.sha384 => sha384,
-      Oids.sha512 => sha512,
-      Oids.sha1 => sha1,
-      _ => null,
-    };
-    return h == null ? null : Uint8List.fromList(h.convert(data).bytes);
-  }
 
   /// GeneralName della TSA: di solito un directoryName [4].
   static String? _generalName(DerNode n) {

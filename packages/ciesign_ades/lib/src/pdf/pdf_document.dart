@@ -1,7 +1,7 @@
 import 'dart:convert';
-import 'dart:io' show zlib;
 import 'dart:typed_data';
 
+import '../limits.dart';
 import 'pdf_objects.dart';
 import 'pdf_parser.dart';
 
@@ -17,9 +17,14 @@ class PdfDocument {
     if (!_startsWithHeader(bytes)) throw const PdfFormatException('Il file non è un PDF');
     try {
       doc._loadXrefChain();
+      // Una xref leggibile ma con le posizioni sbagliate vale come danneggiata.
+      if (doc.trailer['Encrypt'] == null) doc.pages;
     } on Object {
       doc._entries.clear();
+      doc._cache.clear();
+      doc._objStmIndex.clear();
       doc._reconstruct();
+      doc.wasReconstructed = true;
     }
     if (doc.trailer['Encrypt'] != null) {
       throw const PdfFormatException('I PDF protetti da password o cifrati non sono ancora supportati');
@@ -31,11 +36,28 @@ class PdfDocument {
   final Map<int, _XrefEntry> _entries = {};
   final Map<int, PdfObject> _cache = {};
   final Map<int, List<(int, int)>> _objStmIndex = {};
+  final Map<int, Uint8List> _objStmData = {};
+  final Set<int> _resolving = {};
   late PdfDict trailer;
 
   /// Vero se l'ultima sezione xref del file è uno stream (PDF 1.5 o successivi).
   bool lastXrefIsStream = false;
   late int lastXrefOffset;
+
+  /// Vero se la xref era danneggiata e gli oggetti sono stati cercati nel
+  /// file: chi aggiunge una revisione deve scrivere una xref completa.
+  bool wasReconstructed = false;
+
+  /// Numeri degli oggetti presenti.
+  Iterable<int> get objectNumbers => _entries.keys.where((n) => _entries[n]!.kind != 0);
+
+  /// Posizione di un oggetto: offset nel file, oppure stream e indice per
+  /// un oggetto compresso. Nullo se l'oggetto non c'è.
+  ({int generation, int offset, bool compressed, int index})? location(int number) {
+    final e = _entries[number];
+    if (e == null || e.kind == 0) return null;
+    return (generation: e.generation, offset: e.offset, compressed: e.kind == 2, index: e.index);
+  }
 
   int get size => (trailer['Size'] as PdfNumber).intValue;
 
@@ -165,30 +187,57 @@ class PdfDocument {
   /// file tutte le intestazioni "n g obj".
   void _reconstruct() {
     final text = latin1.decode(bytes);
-    for (final m in RegExp(r'(?<![0-9])(\d+)\s+(\d+)\s+obj\b').allMatches(text)) {
+    for (final m in RegExp(r'(?<![0-9])(\d{1,10})\s+(\d{1,5})\s+obj\b').allMatches(text)) {
       _entries[int.parse(m[1]!)] = _XrefEntry.inFile(m.start, int.parse(m[2]!));
     }
     PdfDict? t;
     for (final m in RegExp(r'trailer\s*<<').allMatches(text)) {
-      t = PdfParser(bytes, m.start + 7).readObject() as PdfDict;
+      try {
+        final d = PdfParser(bytes, m.start + 7).readObject();
+        if (d is PdfDict && (d['Root'] != null || t == null)) t = d;
+      } on Object {
+        // Trailer illeggibile: vale il precedente.
+      }
     }
-    t ??= PdfDict();
-    if (t['Root'] == null) {
+    // Negli object stream (PDF 1.5) stanno spesso anche catalogo e pagine;
+    // il dizionario di uno stream xref fa da trailer.
+    for (final n in _entries.keys.toList()) {
+      final PdfObject o;
+      try {
+        o = resolve(PdfRef(n, _entries[n]!.generation));
+      } on Object {
+        _entries.remove(n);
+        continue;
+      }
+      if (o is! PdfStream) continue;
+      final type = (o.dict['Type'] as PdfName?)?.value;
+      if (type == 'XRef' && t == null) t = o.dict.copy();
+      if (type != 'ObjStm') continue;
+      try {
+        final table = _objectStreamTable(n, o);
+        for (var i = 0; i < table.length; i++) {
+          _entries.putIfAbsent(table[i].$1, () => _XrefEntry.compressed(n, i));
+        }
+      } on Object {
+        // Object stream danneggiato: si prosegue con gli altri oggetti.
+      }
+    }
+    t = t?.copy() ?? PdfDict();
+    if (t['Root'] is! PdfRef) {
       for (final n in _entries.keys) {
         final o = resolve(PdfRef(n, _entries[n]!.generation));
-        if (o is PdfDict && (o['Type'] as PdfName?)?.value == 'Catalog') {
-          t['Root'] = PdfRef(n, _entries[n]!.generation);
-          break;
-        }
+        if (o is PdfDict && o['Type'] == const PdfName('Catalog')) t['Root'] = PdfRef(n, _entries[n]!.generation);
       }
     }
     final maxN = _entries.keys.fold(0, (a, b) => a > b ? a : b);
     t['Size'] = PdfNumber(maxN + 1);
-    t.entries.remove('Prev');
+    for (final k in ['Prev', 'XRefStm']) {
+      t.entries.remove(k);
+    }
     trailer = t;
-    lastXrefIsStream = false;
+    lastXrefIsStream = _entries.values.any((e) => e.kind == 2);
     lastXrefOffset = 0;
-    if (trailer['Root'] == null) throw const PdfFormatException('PDF danneggiato: catalogo non trovato');
+    if (trailer['Root'] is! PdfRef) throw const PdfFormatException('PDF danneggiato: catalogo non trovato');
   }
 
   // ------------------------------------------------------------- oggetti
@@ -199,12 +248,21 @@ class PdfDocument {
     if (cached != null) return cached;
     final e = _entries[o.number];
     if (e == null || e.kind == 0) return const PdfNull();
+    // Un oggetto che per essere letto ha bisogno di sé stesso (per esempio la
+    // lunghezza di uno stream dentro lo stream) manderebbe l'app in ciclo.
+    if (!_resolving.add(o.number)) throw const PdfFormatException('Riferimenti circolari nel PDF');
     final PdfObject value;
-    if (e.kind == 1) {
-      final p = PdfParser(bytes, e.offset)..resolveLength = _resolveLength;
-      value = p.readIndirect().object;
-    } else {
-      value = _fromObjectStream(e.offset, e.index);
+    try {
+      if (e.kind == 1) {
+        final p = PdfParser(bytes, e.offset)..resolveLength = _resolveLength;
+        final r = p.readIndirect();
+        if (r.number != o.number) throw const PdfFormatException('Oggetto del PDF fuori posto');
+        value = r.object;
+      } else {
+        value = _fromObjectStream(e.offset, e.index);
+      }
+    } finally {
+      _resolving.remove(o.number);
     }
     _cache[o.number] = value;
     return value;
@@ -215,19 +273,22 @@ class PdfDocument {
   PdfObject _fromObjectStream(int streamNumber, int index) {
     final stm = resolve(PdfRef(streamNumber, 0));
     if (stm is! PdfStream) return const PdfNull();
-    final data = decodeStream(stm);
+    final data = _objStmData[streamNumber] ??= decodeStream(stm);
     final first = (stm.dict['First'] as PdfNumber).intValue;
-    final table = _objStmIndex.putIfAbsent(streamNumber, () {
-      final n = (stm.dict['N'] as PdfNumber).intValue;
-      final p = PdfParser(data);
-      return [for (var i = 0; i < n; i++) (int.parse(p.readToken()), int.parse(p.readToken()))];
-    });
+    final table = _objectStreamTable(streamNumber, stm);
     if (index >= table.length) return const PdfNull();
     return PdfParser(data, first + table[index].$2).readObject();
   }
 
+  /// Tabella "numero, offset" all'inizio di un object stream.
+  List<(int, int)> _objectStreamTable(int number, PdfStream stm) => _objStmIndex.putIfAbsent(number, () {
+    final n = (stm.dict['N'] as PdfNumber).intValue;
+    final p = PdfParser(_objStmData[number] ??= decodeStream(stm));
+    return [for (var i = 0; i < n; i++) (int.parse(p.readToken()), int.parse(p.readToken()))];
+  });
+
   /// Decodifica i filtri FlateDecode (con eventuale predittore PNG).
-  static Uint8List decodeStream(PdfStream s) {
+  static Uint8List decodeStream(PdfStream s, {int maxBytes = Limits.pdfStreamBytes}) {
     final f = s.dict['Filter'];
     final filters = f is PdfName
         ? [f.value]
@@ -237,9 +298,10 @@ class PdfDocument {
     var data = s.data;
     for (final name in filters) {
       if (name != 'FlateDecode') throw PdfFormatException('Filtro $name non supportato');
-      data = Uint8List.fromList(zlib.decode(data));
+      data = boundedInflate(data, max: maxBytes);
     }
-    final parms = s.dict['DecodeParms'];
+    var parms = s.dict['DecodeParms'];
+    if (parms is PdfArray && parms.items.length == 1) parms = parms.items.single;
     if (parms is PdfDict) {
       final pred = (parms['Predictor'] as PdfNumber?)?.intValue ?? 1;
       if (pred >= 10) data = _pngUnpredict(data, (parms['Columns'] as PdfNumber?)?.intValue ?? 1);
@@ -248,6 +310,7 @@ class PdfDocument {
   }
 
   static Uint8List _pngUnpredict(Uint8List data, int columns) {
+    if (columns < 1 || columns > data.length) return data;
     final rows = data.length ~/ (columns + 1);
     final out = Uint8List(rows * columns);
     for (var r = 0; r < rows; r++) {

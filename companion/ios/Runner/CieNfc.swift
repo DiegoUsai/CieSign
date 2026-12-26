@@ -57,6 +57,9 @@ final class CieNfc: NSObject, NFCTagReaderSessionDelegate {
       SceneDelegate.launchURL = nil
     case "deviceName":
       result(UIDevice.current.name.isEmpty ? UIDevice.current.model : UIDevice.current.name)
+    case "protectScreen":
+      SceneDelegate.hideInBackground = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
+      result(nil)
     case "vaultStatus": result(PinVault.status())
     case "vaultSetEnabled":
       PinVault.setEnabled((call.arguments as? [String: Any])?["enabled"] as? Bool ?? false)

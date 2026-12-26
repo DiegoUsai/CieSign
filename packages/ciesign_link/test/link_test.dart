@@ -18,8 +18,8 @@ void main() {
   final pairedPhones = <String, PairedDevice>{};
 
   setUp(() async {
-    pc = await DeviceIdentity.create('UFFICIO-DIEGO');
-    phone = await DeviceIdentity.create('Pixel di Diego');
+    pc = await DeviceIdentity.create('PC-UFFICIO');
+    phone = await DeviceIdentity.create('Telefono di prova');
     pairedPhones.clear();
     server = await PcLinkServer.start(pc, lookup: (id) => pairedPhones[id], port: 0);
   });
@@ -30,7 +30,7 @@ void main() {
   test('QR code: andata e ritorno', () async {
     final o = await server.newPairingOffer(bluetooth: true);
     final p = PairingOffer.parse(o.toUri().toString());
-    expect(p.pcName, 'UFFICIO-DIEGO');
+    expect(p.pcName, 'PC-UFFICIO');
     expect(p.pcPublicKey, pc.publicKey);
     expect(p.token, o.token);
     expect(p.bluetooth, isTrue);
@@ -49,8 +49,8 @@ void main() {
 
     expect(phoneCh.sas, matches(RegExp(r'^\d{6}$')));
     expect(pcCh.sas, phoneCh.sas, reason: 'i due schermi mostrano lo stesso codice');
-    expect(pcCh.peerName, 'Pixel di Diego');
-    expect(phoneCh.peerName, 'UFFICIO-DIEGO');
+    expect(pcCh.peerName, 'Telefono di prova');
+    expect(phoneCh.peerName, 'PC-UFFICIO');
 
     // Entrambi confermano il codice; il PC salva l'abbinamento.
     await phoneCh.send(const PairConfirm(true));

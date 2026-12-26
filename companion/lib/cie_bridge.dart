@@ -3,6 +3,8 @@ import 'package:ciesign_cie/ciesign_cie.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
+import 'local_sign.dart' show LocalSignException;
+
 /// Esito di una sessione con la CIE.
 class CieResult {
   CieResult({
@@ -91,6 +93,20 @@ class CieBridge {
     }
   }
 
+  static int _protected = 0;
+
+  /// Mentre c'è una pagina con il PIN, Android non lascia catturare lo
+  /// schermo e iOS lo nasconde nell'elenco delle app aperte.
+  Future<void> protectScreen(bool on) async {
+    _protected += on ? 1 : -1;
+    if (_protected != (on ? 1 : 0)) return;
+    try {
+      await _channel.invokeMethod<void>('protectScreen', {'on': on});
+    } on Object {
+      // Piattaforma senza questa protezione, o test.
+    }
+  }
+
   Future<({bool available, bool enabled})> nfcStatus() async {
     final m = await _channel.invokeMapMethod<String, bool>('nfcStatus') ?? {};
     return (available: m['available'] ?? false, enabled: m['enabled'] ?? false);
@@ -121,7 +137,7 @@ class CieBridge {
         try {
           return await prepare(cert);
         } on Object catch (e) {
-          throw _PrepareFailed('$e');
+          throw _PrepareFailed(e is LocalSignException ? e.message : 'Il documento non si riesce a preparare per la firma.');
         }
       });
 
@@ -208,7 +224,7 @@ class CieBridge {
     } on CieError {
       rethrow;
     } on Object catch (e) {
-      throw CieError('UNEXPECTED', '$e', trace: '$trace');
+      throw CieError('UNEXPECTED', 'Operazione non riuscita per un problema imprevisto: riprova.', trace: '$trace# $e\n');
     } finally {
       if (began) await _end('Operazione non riuscita');
     }

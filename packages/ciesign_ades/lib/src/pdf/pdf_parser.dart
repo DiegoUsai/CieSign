@@ -49,7 +49,22 @@ class PdfParser {
     return (number: n, generation: g, object: obj);
   }
 
+  /// Annidamento massimo di array e dizionari: oltre, il file è costruito per
+  /// esaurire la memoria.
+  static const maxDepth = 200;
+  var _depth = 0;
+
   PdfObject readObject() {
+    if (_depth >= maxDepth) throw const FormatException('Oggetti PDF troppo annidati');
+    _depth++;
+    try {
+      return _readObject();
+    } finally {
+      _depth--;
+    }
+  }
+
+  PdfObject _readObject() {
     skipWhite();
     if (pos >= data.length) throw const FormatException('Fine inattesa del PDF');
     final c = data[pos];
@@ -192,7 +207,7 @@ class PdfParser {
     int? len;
     if (lenObj is PdfNumber) len = lenObj.intValue;
     if (lenObj is PdfRef && resolveLength != null) len = resolveLength!(lenObj);
-    if (len == null || pos + len > data.length || !_endstreamAt(pos + len)) {
+    if (len == null || len < 0 || pos + len > data.length || !_endstreamAt(pos + len)) {
       len = _findEndstream(pos) - pos;
     }
     final streamData = Uint8List.sublistView(data, pos, pos + len);

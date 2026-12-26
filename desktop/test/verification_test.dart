@@ -42,11 +42,10 @@ void main() {
       expect(small.bottomRight, r.bottomRight);
     });
 
-    test('il corpo del testo segue quello del PDF firmato', () {
-      const lines = ['Firmato con CIE da', 'Nome Cognome', 'il gg/mm/aaaa alle hh:mm', 'Firma elettronica avanzata'];
-      expect(SignatureBoxGeometry.fontSize(200, 64, lines), closeTo(11.2, 0.5));
-      expect(SignatureBoxGeometry.fontSize(400, 200, lines), 11);
-      expect(SignatureBoxGeometry.fontSize(100, 32, lines), lessThan(6));
+    test('il riquadro predefinito mostra il testo su due righe al corpo pieno', () {
+      final l = SignatureAppearanceText.preview.layout(SignatureBoxGeometry.defaultWidth, SignatureBoxGeometry.defaultHeight);
+      expect(l.lines, ['Firmato da Nome Cognome', 'il gg/mm/aaaa hh:mm']);
+      expect(l.fontSize, SignatureAppearanceText.maxFontSize);
     });
   });
 

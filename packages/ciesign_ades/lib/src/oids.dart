@@ -13,6 +13,16 @@ class Oids {
   static const sha384WithRsa = '1.2.840.113549.1.1.12';
   static const sha512WithRsa = '1.2.840.113549.1.1.13';
 
+  static const rsaPss = '1.2.840.113549.1.1.10';
+  static const mgf1 = '1.2.840.113549.1.1.8';
+  static const ecPublicKey = '1.2.840.10045.2.1';
+  static const ecdsaSha256 = '1.2.840.10045.4.3.2';
+  static const ecdsaSha384 = '1.2.840.10045.4.3.3';
+  static const ecdsaSha512 = '1.2.840.10045.4.3.4';
+  static const secp256r1 = '1.2.840.10045.3.1.7';
+  static const secp384r1 = '1.3.132.0.34';
+  static const secp521r1 = '1.3.132.0.35';
+
   static const contentType = '1.2.840.113549.1.9.3';
   static const messageDigest = '1.2.840.113549.1.9.4';
   static const signingTime = '1.2.840.113549.1.9.5';
@@ -33,6 +43,8 @@ class Oids {
   static const extKeyUsage = '2.5.29.37';
   static const crlDistributionPoints = '2.5.29.31';
   static const crlReason = '2.5.29.21';
+  static const issuingDistributionPoint = '2.5.29.28';
+  static const deltaCrlIndicator = '2.5.29.27';
   static const authorityInfoAccess = '1.3.6.1.5.5.7.1.1';
   static const adOcsp = '1.3.6.1.5.5.7.48.1';
   static const adCaIssuers = '1.3.6.1.5.5.7.48.2';

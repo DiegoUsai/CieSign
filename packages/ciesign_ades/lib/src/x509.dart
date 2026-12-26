@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import 'algorithms.dart';
 import 'der.dart';
 import 'oids.dart';
 
@@ -38,11 +39,13 @@ class Certificate {
   DateTime get notBefore => _tbs[_o + 3][0].asTime;
   DateTime get notAfter => _tbs[_o + 3][1].asTime;
 
-  /// Chiave pubblica **RSA**, l'unico tipo usato dalla CIE 3.0.
+  /// Chiave pubblica **RSA**, l'unico tipo usato dalla CIE 3.0; i
+  /// certificati di altri emittenti possono avere chiavi a curva ellittica,
+  /// gestite da [verifyDigest].
   RsaPublicKey get rsaPublicKey {
     final spki = _tbs[_o + 5];
     final alg = spki[0][0].asOid;
-    if (alg != Oids.rsaEncryption) throw UnsupportedError('Chiave pubblica non RSA ($alg)');
+    if (alg != Oids.rsaEncryption && alg != Oids.rsaPss) throw UnsupportedError('Chiave pubblica non RSA ($alg)');
     final bits = spki[1].content;
     final key = DerNode.parse(Uint8List.sublistView(bits, 1));
     return RsaPublicKey(key[0].asBigInt, key[1].asBigInt);
@@ -143,30 +146,43 @@ class Certificate {
   }
 
   /// Vero se [issuer] ha emesso questo certificato: il nome dell'emittente
-  /// coincide e la firma sha256WithRSAEncryption è valida.
+  /// coincide e la firma è valida, con un algoritmo ancora sicuro.
   bool isIssuedBy(Certificate issuer) {
-    if (!_bytesEqual(issuerDer, issuer.subjectDer)) return false;
-    if (signatureAlgorithm != Oids.sha256WithRsa) return false;
-    try {
-      return issuer.rsaPublicKey.verifySha256(sha256.convert(tbsDer).bytes, signatureValue);
-    } on UnsupportedError {
-      return false;
-    }
+    final s = SignatureScheme.parse(_root[1]);
+    return s != null && s.digest.isSecure && isSignedBy(issuer);
   }
 
   /// Verifica una firma fatta con la chiave di questo certificato su [data],
-  /// con l'algoritmo [algorithmOid] (RSA con SHA-1, SHA-256, SHA-384 o SHA-512).
-  bool verifies(String algorithmOid, List<int> data, List<int> signature) {
+  /// con l'algoritmo descritto da [algorithm] (AlgorithmIdentifier).
+  bool verifies(DerNode algorithm, List<int> data, Uint8List signature) {
+    final s = SignatureScheme.parse(algorithm);
+    return s != null && (verifyDigest(s, s.digest.convert(data), signature) ?? false);
+  }
+
+  /// Verifica una firma su un'impronta già calcolata; nullo se la chiave o
+  /// lo schema non sono gestiti, per cui la firma non si può giudicare.
+  bool? verifyDigest(SignatureScheme scheme, List<int> digest, Uint8List signature) {
     try {
-      return rsaPublicKey.verify(algorithmOid, data, signature);
+      final spki = _tbs[_o + 5];
+      final alg = spki[0][0].asOid;
+      if (scheme.family == SignatureFamily.ecdsa) {
+        if (alg != Oids.ecPublicKey) return false;
+        return EcPublicKey(spki[0][1].asOid, Uint8List.sublistView(spki[1].content, 1)).verifyDigest(digest, signature);
+      }
+      if (alg != Oids.rsaEncryption && !(alg == Oids.rsaPss && scheme.family == SignatureFamily.rsaPss)) return false;
+      final key = rsaPublicKey;
+      if (!key.isAcceptable) return null;
+      return scheme.family == SignatureFamily.rsaPss
+          ? key.verifyPss(scheme, digest, signature)
+          : key.verifyPkcs1(scheme.digest, digest, signature);
     } on UnsupportedError {
-      return false;
+      return null;
     }
   }
 
-  /// Come [isIssuedBy], ma con qualunque algoritmo RSA supportato.
+  /// Come [isIssuedBy], ma accetta anche gli algoritmi superati.
   bool isSignedBy(Certificate issuer) =>
-      _bytesEqual(issuerDer, issuer.subjectDer) && issuer.verifies(signatureAlgorithm, tbsDer, signatureValue);
+      _bytesEqual(issuerDer, issuer.subjectDer) && issuer.verifies(_root[1], tbsDer, signatureValue);
 
   bool isValidAt(DateTime t) => !t.isBefore(notBefore) && !t.isAfter(notAfter);
 
@@ -232,21 +248,25 @@ class RsaPublicKey {
 
   int get sizeInBytes => (modulus.bitLength + 7) >> 3;
 
-  /// Verifica una firma **PKCS#1 v1.5** di [data] con l'algoritmo indicato.
-  bool verify(String algorithmOid, List<int> data, List<int> signature) {
-    final (hash, prefix) = switch (algorithmOid) {
-      Oids.sha256WithRsa => (sha256, Rsa.sha256DigestInfoPrefix),
-      Oids.sha1WithRsa => (sha1, Rsa.sha1DigestInfoPrefix),
-      Oids.sha384WithRsa => (sha384, Rsa.sha384DigestInfoPrefix),
-      Oids.sha512WithRsa => (sha512, Rsa.sha512DigestInfoPrefix),
-      _ => throw UnsupportedError('Algoritmo di firma non supportato ($algorithmOid)'),
-    };
-    final t = [...prefix, ...hash.convert(data).bytes];
+  /// Misure accettate. Un modulo o un esponente smisurati, scritti in un
+  /// certificato costruito apposta, bloccherebbero l'app per minuti; sotto i
+  /// 1024 bit la chiave non protegge più nulla.
+  bool get isAcceptable => modulus.bitLength >= 1024 && modulus.bitLength <= 16384 && exponent.bitLength <= 64;
+
+  /// Verifica una firma **PKCS#1 v1.5** su un'impronta già calcolata.
+  bool verifyPkcs1(DigestAlgorithm algorithm, List<int> digest, List<int> signature) {
+    final t = [
+      ...switch (algorithm) {
+        DigestAlgorithm.sha1 => Rsa.sha1DigestInfoPrefix,
+        DigestAlgorithm.sha256 => Rsa.sha256DigestInfoPrefix,
+        DigestAlgorithm.sha384 => Rsa.sha384DigestInfoPrefix,
+        DigestAlgorithm.sha512 => Rsa.sha512DigestInfoPrefix,
+      },
+      ...digest,
+    ];
     final k = sizeInBytes;
-    if (signature.length != k || k < t.length + 11) return false;
-    final s = _toBigInt(signature);
-    if (s >= modulus) return false;
-    final em = _fromBigInt(s.modPow(exponent, modulus), k);
+    final em = _open(signature, k);
+    if (em == null || k < t.length + 11) return false;
     final expected = [0x00, 0x01, ...List.filled(k - t.length - 3, 0xff), 0x00, ...t];
     var diff = 0;
     for (var i = 0; i < k; i++) {
@@ -256,18 +276,22 @@ class RsaPublicKey {
   }
 
   /// Verifica una firma **PKCS#1 v1.5** su un'impronta SHA-256.
-  bool verifySha256(List<int> digest, List<int> signature) {
-    if (signature.length != sizeInBytes) return false;
+  bool verifySha256(List<int> digest, List<int> signature) => verifyPkcs1(DigestAlgorithm.sha256, digest, signature);
+
+  /// Verifica una firma **RSA-PSS** (RFC 8017, 8.1.2) su un'impronta.
+  bool verifyPss(SignatureScheme scheme, List<int> digest, List<int> signature) {
+    final emBits = modulus.bitLength - 1;
+    final em = _open(signature, (emBits + 7) >> 3);
+    return em != null && emsaPssVerify(em, emBits, digest, scheme);
+  }
+
+  /// Applica la chiave pubblica alla firma; nullo se la misura non torna.
+  Uint8List? _open(List<int> signature, int length) {
+    if (!isAcceptable || signature.length != sizeInBytes) return null;
     final s = _toBigInt(signature);
-    if (s >= modulus) return false;
-    final em = _fromBigInt(s.modPow(exponent, modulus), sizeInBytes);
-    final expected = Rsa.pkcs1v15Encode(digest, sizeInBytes);
-    if (em.length != expected.length) return false;
-    var diff = 0;
-    for (var i = 0; i < em.length; i++) {
-      diff |= em[i] ^ expected[i];
-    }
-    return diff == 0;
+    if (s >= modulus) return null;
+    final m = s.modPow(exponent, modulus);
+    return m.bitLength > length * 8 ? null : _fromBigInt(m, length);
   }
 }
 

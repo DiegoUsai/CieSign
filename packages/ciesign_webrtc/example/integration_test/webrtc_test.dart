@@ -11,7 +11,7 @@ import 'package:integration_test/integration_test.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets('data channel WebRTC con il protocollo di CIE Sign', (tester) async {
+  testWidgets('data channel WebRTC con il protocollo di Firmami', (tester) async {
     debugPrint('creo i peer');
     final phonePeer = await createWebRtcPeer(const []);
     final pcPeer = await createWebRtcPeer(const []);
