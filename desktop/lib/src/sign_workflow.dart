@@ -8,7 +8,6 @@ import 'package:ciesign_link/ciesign_link.dart';
 import 'link_service.dart';
 import 'signers.dart';
 
-enum DocumentKind { pdf, p7m, other }
 
 /// Documento aperto nell'app.
 class OpenedDocument {
@@ -19,14 +18,8 @@ class OpenedDocument {
 
   String get name => path.split(RegExp(r'[\\/]')).last;
 
-  DocumentKind get kind {
-    final lower = name.toLowerCase();
-    if (lower.endsWith('.p7m') || lower.endsWith('.p7s')) return DocumentKind.p7m;
-    if (bytes.length > 4 && String.fromCharCodes(bytes.sublist(0, min(1024, bytes.length))).contains('%PDF-')) {
-      return DocumentKind.pdf;
-    }
-    return DocumentKind.other;
-  }
+  /// Tipo secondo il contenuto, con lo stesso criterio della verifica.
+  late final ContentKind kind = Unwrapper.detectKind(name, bytes);
 }
 
 class SignResult {
@@ -39,11 +32,14 @@ class SignResult {
 /// Flusso completo di una firma: certificato, preparazione, richiesta allo
 /// smartphone, inserimento della firma. Indipendente dall'interfaccia.
 class SignWorkflow {
-  SignWorkflow(this.signer, {this.link, this.requestLifetime = const Duration(seconds: 60)});
+  SignWorkflow(this.signer, {this.link, this.requestLifetime = const Duration(seconds: 60), this.readingTime = const Duration(minutes: 10)});
 
   final CardSigner signer;
   final LinkService? link;
   final Duration requestLifetime;
+
+  /// Tempo per leggere il documento sullo smartphone, da quando lo chiede.
+  final Duration readingTime;
 
   static String signedName(String name, SignFormat f) {
     if (f == SignFormat.cades) return '$name.p7m';
@@ -51,9 +47,17 @@ class SignWorkflow {
     return dot > 0 ? '${name.substring(0, dot)}-signed${name.substring(dot)}' : '$name-signed.pdf';
   }
 
+  /// Nome proposto per il file firmato: mai quello dell'originale, che
+  /// altrimenti una conferma distratta sovrascriverebbe.
+  static String suggestedName(OpenedDocument doc, SignFormat f) {
+    if (!isCosign(doc, f)) return signedName(doc.name, f);
+    final m = RegExp(r'^(.*?)((?:\.[A-Za-z0-9]{1,5})?(?:\.p7m)+)$', caseSensitive: false).firstMatch(doc.name);
+    return m == null ? '${doc.name}-firmato' : '${m[1]}-firmato${m[2]}';
+  }
+
   /// Un .p7m con il documento dentro si firma in parallelo, non con una nuova busta.
   static bool isCosign(OpenedDocument doc, SignFormat format) {
-    if (format != SignFormat.cades || doc.kind != DocumentKind.p7m) return false;
+    if (format != SignFormat.cades || doc.kind != ContentKind.p7m) return false;
     try {
       return !CmsSignedData.parse(doc.bytes).isDetached;
     } on Object {
@@ -74,20 +78,20 @@ class SignWorkflow {
     onStatus?.call('Preparazione del documento…');
     final Uint8List attrs;
     final Uint8List Function(Uint8List) finish;
-    Uint8List? servedDocument;
+    final Uint8List servedDocument;
     if (format == SignFormat.pades) {
-      final p = PadesPreparation.prepare(doc.bytes, cert, visible: visible);
+      final p = await PadesPreparation.prepareAsync(doc.bytes, cert, visible: visible);
       attrs = p.signedAttributes;
       finish = p.finish;
       servedDocument = p.preparedPdf;
     } else if (isCosign(doc, format)) {
       // Firma parallela: la busta resta una, con un firmatario in più.
-      final p = CadesPreparation.cosign(doc.bytes, cert);
+      final p = await CadesPreparation.prepareAsync(doc.bytes, cert, cosign: true);
       attrs = p.signedAttributes;
       finish = p.finish;
       servedDocument = p.content;
     } else {
-      final p = CadesPreparation.prepare(doc.bytes, cert);
+      final p = await CadesPreparation.prepareAsync(doc.bytes, cert);
       attrs = p.signedAttributes;
       finish = p.finish;
       servedDocument = doc.bytes;
@@ -96,12 +100,13 @@ class SignWorkflow {
     final request = SignRequest(
       id: _newId(),
       documentName: doc.name,
-      documentSize: doc.bytes.length,
+      documentSize: servedDocument.length,
       format: format,
       signedAttributes: attrs,
       expiresAt: DateTime.now().add(requestLifetime),
       visiblePage: visible == null ? null : visible.pageIndex + 1,
       documentAvailable: link != null,
+      readingTime: link == null ? null : readingTime,
     );
 
     // Se lo smartphone chiede di vedere il documento (UC10), lo riceve a blocchi.
@@ -109,11 +114,17 @@ class SignWorkflow {
     if (link != null) {
       docServer = link!.incoming.listen((e) async {
         final (c, m) = e;
-        if (m is! DocumentRequest || m.id != request.id) return;
-        final data = servedDocument!;
+        if (m is! DocumentRequest || m.id != request.id || request.isExpired()) return;
+        request.extendForReading();
+        onStatus?.call('Il documento è aperto sullo smartphone…');
+        final data = servedDocument;
         for (var off = 0; off < data.length; off += DocumentChunk.chunkSize) {
           final end = min(off + DocumentChunk.chunkSize, data.length);
-          await c.send(DocumentChunk(m.id, off, Uint8List.sublistView(data, off, end), end == data.length));
+          try {
+            await c.send(DocumentChunk(m.id, off, Uint8List.sublistView(data, off, end), end == data.length));
+          } on Object {
+            return; // lo smartphone si è scollegato
+          }
         }
       });
     }
@@ -127,7 +138,7 @@ class SignWorkflow {
       final signature = await signer.sign(request);
       onStatus?.call('Inserimento della firma…');
       final out = finish(signature);
-      return SignResult(out, isCosign(doc, format) ? doc.name : signedName(doc.name, format), cert.holderName);
+      return SignResult(out, suggestedName(doc, format), cert.holderName);
     } on SignatureMismatchException {
       throw SignFailure('La firma ricevuta non corrisponde: è stata usata una CIE diversa da quella registrata?');
     } finally {

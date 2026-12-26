@@ -49,6 +49,9 @@ class CieSignApp extends StatelessWidget {
     return MaterialApp(
       title: FirmamiColors.appName,
       debugShowCheckedModeBanner: false,
+      locale: FirmamiInfo.locale,
+      supportedLocales: const [FirmamiInfo.locale],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
       theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: seed)),
       darkTheme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark)),
       // Lo splash animato parte solo nell'app vera, non nei test.
@@ -106,7 +109,7 @@ class _HomePageState extends State<HomePage> {
         if (!mounted) return;
         l.addListener(() => setState(() {}));
         setState(() => _link = l);
-      }, onError: (Object e) => setState(() => _linkError = '$e'));
+      }, onError: (Object e) => setState(() => _linkError = linkErrorText(e)));
     }
   }
 
@@ -166,14 +169,22 @@ class _HomePageState extends State<HomePage> {
       if (tree == null) continue;
       docs.add(ReportDocument(name: it.name, tree: tree, evaluations: it.evaluationsAt(ws.reference), marks: ws.set.marksOf(it)));
     }
-    if (docs.isEmpty) return;
-    final pdf = await VerificationReportPdf.build(docs, reference: ws.reference, appVersion: '0.1.0');
+    if (docs.isEmpty) {
+      messenger.showSnackBar(const SnackBar(content: Text('Nessun documento leggibile da inserire nel rapporto.')));
+      return;
+    }
+    final pdf = await VerificationReportPdf.build(docs, reference: ws.reference, appVersion: FirmamiInfo.version);
     final first = items.first.source.id;
     final name = all ? 'rapporto-verifica-${docs.length}-documenti.pdf' : 'rapporto-verifica-${items.first.name}.pdf';
     final loc = await getSaveLocation(suggestedName: name, initialDirectory: File(first).parent.path);
     if (loc == null) return;
-    await File(loc.path).writeAsBytes(pdf, flush: true);
-    messenger.showSnackBar(SnackBar(content: Text('Rapporto salvato in ${loc.path}')));
+    var text = 'Rapporto salvato in ${loc.path}';
+    try {
+      await File(loc.path).writeAsBytes(pdf, flush: true);
+    } on FileSystemException {
+      text = 'Non si riesce a scrivere in ${loc.path}: scegli un\'altra cartella.';
+    }
+    messenger.showSnackBar(SnackBar(content: Text(text)));
   }
 
   @override
@@ -199,6 +210,7 @@ class _HomePageState extends State<HomePage> {
             tooltip: 'Altre opzioni',
             onSelected: (v) {
               if (v == 'dev') setState(() => _dev = !_dev);
+              if (v == 'info') FirmamiInfo.showAbout(context);
               if (v == 'internet') _link?.setInternetEnabled(!_link!.internetEnabled);
             },
             itemBuilder: (context) => [
@@ -209,6 +221,7 @@ class _HomePageState extends State<HomePage> {
                   child: const Text('Il telefono non è sulla stessa rete'),
                 ),
               CheckedPopupMenuItem(value: 'dev', checked: _dev, child: const Text('Modalità sviluppatore')),
+              const PopupMenuItem(value: 'info', child: Text('Informazioni e licenze')),
             ],
           ),
           const SizedBox(width: 8),

@@ -17,11 +17,14 @@ abstract class CardSigner {
 
   Future<Certificate> certificate();
 
+  /// Interrompe la firma in corso.
+  void cancel() {}
+
   /// Restituisce la firma PKCS#1 v1.5 dell'impronta degli attributi firmati.
   Future<Uint8List> sign(SignRequest request);
 }
 
-class TestSigner implements CardSigner {
+class TestSigner extends CardSigner {
   Certificate? _cert;
   RsaPrivateKey? _key;
 
@@ -58,10 +61,16 @@ class SignFailure implements Exception {
   String toString() => message;
 }
 
-class PhoneSigner implements CardSigner {
+class PhoneSigner extends CardSigner {
   PhoneSigner(this.link);
 
   final LinkService link;
+  final _cancelled = Completer<void>();
+
+  @override
+  void cancel() {
+    if (!_cancelled.isCompleted) _cancelled.complete();
+  }
 
   @override
   String get label => 'Smartphone ${link.activeSession?.peerName ?? ''}'.trim();
@@ -77,22 +86,41 @@ class PhoneSigner implements CardSigner {
 
   @override
   Future<Certificate> certificate() async {
-    final reply = await link.request(_session, const CertificateRequest(), (m) => m is CertificateResponse);
-    return Certificate.fromDer((reply as CertificateResponse).certificate);
+    try {
+      // Al primo uso l'utente deve inserire il PIN e appoggiare la carta.
+      final reply = await link.request(
+        _session,
+        const CertificateRequest(),
+        (m) => m is CertificateResponse,
+        timeout: const Duration(minutes: 2),
+        cancelled: _cancelled.future,
+      );
+      return Certificate.fromDer((reply as CertificateResponse).certificate);
+    } on LinkException catch (e) {
+      throw SignFailure(e.message);
+    }
   }
 
   @override
   Future<Uint8List> sign(SignRequest request) async {
-    final timeout = request.expiresAt.difference(DateTime.now()) + const Duration(seconds: 5);
-    final reply = await link.request(
-      _session,
-      request,
-      (m) =>
-          (m is SignResponse && m.id == request.id) ||
-          (m is SignRejected && m.id == request.id) ||
-          (m is SignError && m.id == request.id),
-      timeout: timeout,
-    );
+    final session = _session;
+    final LinkMessage reply;
+    try {
+      reply = await link.request(
+        session,
+        request,
+        (m) =>
+            (m is SignResponse && m.id == request.id) ||
+            (m is SignRejected && m.id == request.id) ||
+            (m is SignError && m.id == request.id),
+        deadline: () => request.expiresAt.add(const Duration(seconds: 5)),
+        cancelled: _cancelled.future,
+      );
+    } on LinkException catch (e) {
+      // Il telefono chiude la richiesta, che altrimenti resterebbe a schermo.
+      session.send(Cancel(request.id)).ignore();
+      throw SignFailure(e.message);
+    }
     return switch (reply) {
       SignResponse r => r.signature,
       SignRejected r => throw SignFailure(

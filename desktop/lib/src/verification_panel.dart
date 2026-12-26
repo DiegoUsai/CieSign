@@ -29,7 +29,20 @@ class VerificationPanel extends StatelessWidget {
     required this.documentName,
     this.reference,
     this.checkingRevocation = false,
+    this.signatureError,
+    this.onCheckRevocation,
+    this.onShowSigned,
   });
+
+  /// Messaggio quando nel documento ci sono firme che non si leggono.
+  final String? signatureError;
+
+  /// Controllo di revoca a richiesta, per gli emittenti non riconosciuti;
+  /// nullo se non serve.
+  final VoidCallback? onCheckRevocation;
+
+  /// Mostra la versione del PDF coperta da una firma.
+  final void Function(SignatureEvaluation e)? onShowSigned;
 
   final List<SignatureEvaluation> evaluations;
   final String documentName;
@@ -42,7 +55,9 @@ class VerificationPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final scheme = Theme.of(context).colorScheme;
-    final worst = evaluations.isEmpty ? null : worstOutcome(evaluations);
+    final error = signatureError != null;
+    final none = evaluations.isEmpty && !error;
+    final worst = none ? null : worstOutcome(evaluations, error: error);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -50,18 +65,24 @@ class VerificationPanel extends StatelessWidget {
           key: const ValueKey('esito-verifica'),
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
-            color: evaluations.isEmpty ? scheme.surfaceContainerHighest : outcomeColor(worst).withValues(alpha: 0.12),
+            color: none ? scheme.surfaceContainerHighest : outcomeColor(worst).withValues(alpha: 0.12),
             borderRadius: BorderRadius.circular(8),
           ),
           child: Row(
             children: [
-              Icon(evaluations.isEmpty ? Icons.info_outline : outcomeIcon(worst), color: evaluations.isEmpty ? null : outcomeColor(worst)),
+              ExcludeSemantics(
+                child: Icon(none ? Icons.info_outline : outcomeIcon(worst), color: none ? null : outcomeColor(worst)),
+              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(overallText(evaluations), style: t.titleSmall),
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(overallText(evaluations, error: error), style: t.titleSmall),
+                    ),
+                    if (error) Text(signatureError!, style: t.bodySmall),
                     if (reference != null) Text('Verifica alla data ${formatDate(reference)}', style: t.bodySmall),
                     if (checkingRevocation)
                       Row(
@@ -78,12 +99,14 @@ class VerificationPanel extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 8),
-        for (final e in evaluations) SignatureTile(evaluation: e),
-        if (evaluations.isNotEmpty)
+        for (final e in evaluations)
+          SignatureTile(evaluation: e, onShowSigned: onShowSigned == null ? null : () => onShowSigned!(e)),
+        if (onCheckRevocation != null) RevocationConsent(onCheck: onCheckRevocation!),
+        if (!none)
           Align(
             alignment: Alignment.centerLeft,
             child: TextButton.icon(
-              onPressed: () => showTextReport(context, documentName, evaluations, reference),
+              onPressed: () => showTextReport(context, documentName, evaluations, reference, error: error),
               icon: const Icon(Icons.copy_all_outlined),
               label: const Text('Rapporto in testo'),
             ),
@@ -93,10 +116,39 @@ class VerificationPanel extends StatelessWidget {
   }
 }
 
+/// Il controllo di revoca per un emittente non riconosciuto parte solo su
+/// richiesta: contatta indirizzi scelti da chi ha creato il certificato.
+class RevocationConsent extends StatelessWidget {
+  const RevocationConsent({super.key, required this.onCheck});
+  final VoidCallback onCheck;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Per sapere se il certificato è stato revocato, Firmami deve contattare i servizi indicati nel certificato '
+          'stesso. Il gestore di quei servizi potrà vedere il tuo indirizzo di rete.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+        TextButton.icon(
+          key: const ValueKey('controlla-revoca'),
+          onPressed: onCheck,
+          icon: const Icon(Icons.travel_explore),
+          label: const Text('Controlla la revoca'),
+        ),
+      ],
+    ),
+  );
+}
+
 /// Una firma: riga sintetica sempre visibile, controlli e pulsanti a richiesta.
 class SignatureTile extends StatefulWidget {
-  const SignatureTile({super.key, required this.evaluation});
+  const SignatureTile({super.key, required this.evaluation, this.onShowSigned});
   final SignatureEvaluation evaluation;
+  final VoidCallback? onShowSigned;
 
   @override
   State<SignatureTile> createState() => _SignatureTileState();
@@ -119,41 +171,51 @@ class _SignatureTileState extends State<SignatureTile> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          InkWell(
+          Semantics(
+            button: true,
+            expanded: _open,
+            label: '$kind di ${e.title}, ${e.verdict.toLowerCase()}. ${_open ? 'Chiudi' : 'Apri'} i dettagli',
+            excludeSemantics: true,
             onTap: () => setState(() => _open = !_open),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(outcomeIcon(e.outcome), color: color, size: 22),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(r.isDocumentTimestamp ? kind : e.title, style: t.titleSmall),
-                        Text(
-                          [
-                            r.isDocumentTimestamp ? (r.timestamp?.tsaName ?? '') : '$kind, ${formatDate(when)}',
-                            ?e.where,
-                          ].join('\n'),
-                          style: t.bodySmall,
-                        ),
-                      ],
+            child: InkWell(
+              onTap: () => setState(() => _open = !_open),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(outcomeIcon(e.outcome), color: color, size: 22),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(r.isDocumentTimestamp ? kind : e.title, style: t.titleSmall),
+                          Text(
+                            [
+                              r.isDocumentTimestamp ? (r.timestamp?.tsaName ?? '') : '$kind, ${formatDate(when)}',
+                              ?e.where,
+                            ].join('\n'),
+                            style: t.bodySmall,
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                    decoration: BoxDecoration(
-                      border: Border.all(color: color),
-                      borderRadius: BorderRadius.circular(12),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(
+                        border: Border.all(color: color),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        e.verdict,
+                        style: t.labelSmall?.copyWith(color: color, fontWeight: FontWeight.bold),
+                      ),
                     ),
-                    child: Text(e.verdict, style: t.labelSmall?.copyWith(color: color, fontWeight: FontWeight.bold)),
-                  ),
-                  Icon(_open ? Icons.expand_less : Icons.expand_more),
-                ],
+                    Icon(_open ? Icons.expand_less : Icons.expand_more),
+                  ],
+                ),
               ),
             ),
           ),
@@ -161,6 +223,21 @@ class _SignatureTileState extends State<SignatureTile> {
             Padding(
               padding: const EdgeInsets.fromLTRB(44, 0, 12, 10),
               child: Text(e.reason!, style: t.bodySmall?.copyWith(color: color)),
+            ),
+          if (widget.onShowSigned != null &&
+              r.signedLength != null &&
+              r.laterChanges.index > LaterChanges.signaturesOnly.index)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(36, 0, 12, 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  key: const ValueKey('versione-firmata'),
+                  onPressed: widget.onShowSigned,
+                  icon: const Icon(Icons.history_edu_outlined),
+                  label: const Text('Vedi la versione firmata'),
+                ),
+              ),
             ),
           if (_open) _details(context, e),
         ],
@@ -194,24 +271,29 @@ class _SignatureTileState extends State<SignatureTile> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          check(r.isIntact, r.isDocumentTimestamp && r.isIntact ? 'Marca temporale integra' : integrityText(r.integrity)),
+          check(
+            r.isIntact ? true : (r.integrity.isBroken ? false : null),
+            r.isDocumentTimestamp && r.isIntact ? 'Marca temporale integra' : integrityText(r.integrity),
+          ),
           check(r.isDocumentTimestamp && !certOk ? null : certOk, e.certificateTimeText),
           if (!r.isDocumentTimestamp)
-            check(
-              switch (rev) {
-                RevocationStatus.good => true,
-                RevocationStatus.revoked => !e.isRevokedAtReference,
-                _ => null,
-              },
-              e.revocationText,
-            ),
+            check(switch (rev) {
+              RevocationStatus.good => true,
+              RevocationStatus.revoked => !e.isRevokedAtReference,
+              _ => null,
+            }, e.revocationText),
           if (r.chain != null)
-            check(
-              r.chain!.status == ChainStatus.brokenChain || r.chain!.status == ChainStatus.cieExpired ? false : true,
-              e.chainText,
-            ),
+            check(switch (r.chain!.status) {
+              ChainStatus.cie => r.chain!.signerAllowsSignature ? true : null,
+              ChainStatus.unknownIssuer => null,
+              ChainStatus.brokenChain || ChainStatus.cieExpired => false,
+            }, e.chainText),
           if (r.hasTimestamp && !r.isDocumentTimestamp) check(r.timestamp?.isValid, e.timestampText),
-          if (r.coversWholeDocument == false) check(null, 'Il documento ha aggiunte successive a questa firma'),
+          if (r.coversWholeDocument != null)
+            check(
+              r.laterChanges.index <= LaterChanges.signaturesOnly.index ? true : null,
+              laterChangesText(r.laterChanges),
+            ),
           const SizedBox(height: 4),
           Wrap(
             spacing: 8,
@@ -268,8 +350,14 @@ Future<void> showLines(BuildContext context, String title, List<ReportLine> line
   );
 }
 
-Future<void> showTextReport(BuildContext context, String documentName, List<SignatureEvaluation> evals, DateTime? at) {
-  final text = verificationReportText(documentName, evals, at: at);
+Future<void> showTextReport(
+  BuildContext context,
+  String documentName,
+  List<SignatureEvaluation> evals,
+  DateTime? at, {
+  bool error = false,
+}) {
+  final text = verificationReportText(documentName, evals, at: at, error: error);
   return showDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
@@ -285,7 +373,8 @@ Future<void> showTextReport(BuildContext context, String documentName, List<Sign
           onPressed: () async {
             await Clipboard.setData(ClipboardData(text: text));
             if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Rapporto copiato negli appunti.')));
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('Rapporto copiato negli appunti.')));
             }
           },
           icon: const Icon(Icons.copy),

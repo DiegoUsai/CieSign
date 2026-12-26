@@ -37,7 +37,7 @@ void main() {
       final p7m = OpenedDocument('C:\\Doc\\a.pdf.p7m', first.bytes);
       expect(SignWorkflow.isCosign(p7m, SignFormat.cades), isTrue);
       final second = await wf.run(p7m, SignFormat.cades);
-      expect(second.suggestedName, 'a.pdf.p7m');
+      expect(second.suggestedName, 'a-firmato.pdf.p7m', reason: 'il file di partenza non va sovrascritto');
       final f = CadesFile.open(second.bytes);
       expect(f.content, pdf);
       expect(f.reports, hasLength(2));
@@ -49,7 +49,7 @@ void main() {
     await tester.runAsync(() async {
       final pdf = File('test/resources/semplice.pdf').readAsBytesSync();
       final doc = OpenedDocument('C:\\Documenti\\contratto.pdf', pdf);
-      expect(doc.kind, DocumentKind.pdf);
+      expect(doc.kind, ContentKind.pdf);
       final wf = SignWorkflow(TestSigner());
 
       final pades = await wf.run(
