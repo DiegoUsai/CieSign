@@ -1,5 +1,6 @@
 import 'cms.dart';
 import 'oids.dart';
+import 'pdf/revisions.dart';
 import 'revocation.dart';
 import 'trust.dart';
 import 'verify.dart';
@@ -31,7 +32,19 @@ String integrityText(SignatureIntegrity i) => switch (i) {
   SignatureIntegrity.contentModified => 'Documento modificato dopo la firma',
   SignatureIntegrity.signatureInvalid => 'Firma non valida',
   SignatureIntegrity.certificateMissing => 'Certificato del firmatario assente',
-  SignatureIntegrity.unsupportedAlgorithm => 'Algoritmo non supportato',
+  SignatureIntegrity.malformed => 'Struttura della firma non regolare',
+  SignatureIntegrity.unsupportedAlgorithm => 'Algoritmo di firma non riconosciuto',
+  SignatureIntegrity.weakAlgorithm => 'Firma fatta con un algoritmo superato (SHA-1)',
+  SignatureIntegrity.unreadable => 'Firma presente ma non leggibile',
+};
+
+/// Che cosa è cambiato nel PDF dopo la firma, in una frase.
+String laterChangesText(LaterChanges c) => switch (c) {
+  LaterChanges.none => 'Copre l\'intero documento',
+  LaterChanges.signaturesOnly => 'Dopo questa firma sono state aggiunte solo altre firme o marche temporali',
+  LaterChanges.formFields => 'Dopo la firma sono stati compilati o cambiati campi del modulo',
+  LaterChanges.content => 'Il documento è stato cambiato dopo la firma: ciò che vedi può essere diverso da ciò che è stato firmato',
+  LaterChanges.unknown => 'Dopo la firma ci sono aggiunte che non si riescono ad analizzare',
 };
 
 String hexBytes(List<int> b, {String sep = ':'}) =>
@@ -97,7 +110,8 @@ class SignatureEvaluation {
   /// non basta a rendere valida una firma con certificato scaduto.
   Outcome get outcome {
     final r = report;
-    if (!r.isIntact) return Outcome.invalid;
+    if (r.integrity.isBroken) return Outcome.invalid;
+    if (!r.isIntact) return Outcome.warning;
     final time = certificateTime;
     if (r.isDocumentTimestamp) return Outcome.warning;
     if (time == CertificateTime.expired || time == CertificateTime.notYetValid) return Outcome.invalid;
@@ -105,10 +119,16 @@ class SignatureEvaluation {
     if (chain == ChainStatus.brokenChain || chain == ChainStatus.cieExpired) return Outcome.invalid;
     if (isRevokedAtReference) return Outcome.invalid;
     if (chain != ChainStatus.cie) return Outcome.warning;
+    if (!r.chain!.signerAllowsSignature || !r.protectsCertificate) return Outcome.warning;
+    if (_changedAfterSigning) return Outcome.warning;
     if (time == CertificateTime.validAtTimestamp) return Outcome.warning;
-    if (revocation.status == RevocationStatus.unknown) return Outcome.warning;
+    // Senza un esito della revoca la firma non si può dichiarare valida.
+    if (revocation.status != RevocationStatus.good && revocation.status != RevocationStatus.revoked) return Outcome.warning;
     return Outcome.valid;
   }
+
+  /// Il PDF è cambiato dopo la firma oltre le aggiunte ammesse.
+  bool get _changedAfterSigning => report.laterChanges.index > LaterChanges.signaturesOnly.index;
 
   /// Esito in una parola, come in Aruba Sign.
   String get verdict => switch (outcome) {
@@ -124,6 +144,7 @@ class SignatureEvaluation {
     if (!r.isIntact) return integrityText(r.integrity);
     final time = certificateTime;
     if (r.isDocumentTimestamp) {
+      if (_changedAfterSigning) return laterChangesText(r.laterChanges);
       return time == CertificateTime.valid
           ? 'Marca temporale integra, autorità di marcatura non verificata'
           : certificateTimeText;
@@ -136,11 +157,23 @@ class SignatureEvaluation {
     if (r.chain?.status == ChainStatus.brokenChain) return 'Catena di certificazione non valida';
     if (r.chain?.status == ChainStatus.cieExpired) return 'Certificato CIE scaduto alla data della firma';
     if (isRevokedAtReference) return revocationText;
+    if (_changedAfterSigning) return laterChangesText(r.laterChanges);
     if (r.chain?.status != ChainStatus.cie) return 'Firma integra, ma l\'emittente del certificato non è riconosciuto';
+    if (!r.chain!.signerAllowsSignature) return 'Il certificato non è abilitato alla firma';
+    if (!r.protectsCertificate) return 'La firma non dichiara in modo protetto il certificato usato';
     if (time == CertificateTime.validAtTimestamp) {
       return 'Certificato scaduto e marca temporale di un\'autorità di marcatura non verificata';
     }
-    if (revocation.status == RevocationStatus.unknown) return 'Impossibile verificare se il certificato è stato revocato';
+    switch (revocation.status) {
+      case RevocationStatus.unknown:
+        return 'Impossibile verificare se il certificato è stato revocato';
+      case RevocationStatus.notChecked:
+        return 'Il controllo della revoca del certificato non è stato fatto';
+      case RevocationStatus.pending:
+        return 'Controllo della revoca del certificato in corso';
+      case RevocationStatus.good || RevocationStatus.revoked:
+        break;
+    }
     return null;
   }
 
@@ -152,7 +185,7 @@ class SignatureEvaluation {
     final why = reason;
     return switch (outcome) {
       Outcome.valid => 'Firma integra, certificato valido',
-      Outcome.warning => 'Da controllare: $why',
+      Outcome.warning => 'Da controllare: ${why![0].toLowerCase()}${why.substring(1)}',
       Outcome.invalid => 'Non valida: ${why![0].toLowerCase()}${why.substring(1)}',
     };
   }
@@ -183,7 +216,9 @@ class SignatureEvaluation {
     final via = rv.source == null ? '' : ' (${rv.source}${rv.checkedAt == null ? '' : ' del ${formatDate(rv.checkedAt)}'})';
     switch (rv.status) {
       case RevocationStatus.notChecked:
-        return 'Revoca non controllata';
+        return 'Revoca non controllata${rv.message == null ? '' : ': ${rv.message}'}';
+      case RevocationStatus.pending:
+        return 'Controllo della revoca in corso';
       case RevocationStatus.unknown:
         return 'Revoca non verificabile: ${rv.message ?? 'nessuna risposta'}';
       case RevocationStatus.good:
@@ -252,12 +287,7 @@ class SignatureEvaluation {
       ] else
         ('Data certificata', formatDate(r.signingTime, seconds: true)),
       if (r.coversWholeDocument != null)
-        (
-          'Copertura',
-          r.coversWholeDocument!
-              ? 'Copre l\'intero documento'
-              : 'Il documento ha aggiunte successive a questa firma (per esempio altre firme o marche)',
-        ),
+        ('Copertura', laterChangesText(r.laterChanges)),
       if (r.fieldName != null && r.fieldName!.isNotEmpty) ('Campo firma', r.fieldName!),
       ('Verificata alla data', formatDate(at)),
     ];
@@ -287,16 +317,19 @@ class SignatureEvaluation {
 }
 
 /// Esito peggiore fra più firme; [Outcome.valid] se non ce ne sono.
-Outcome worstOutcome(Iterable<SignatureEvaluation> e) {
+Outcome worstOutcome(Iterable<SignatureEvaluation> e, {bool error = false}) {
   final o = e.map((x) => x.outcome).toSet();
   if (o.contains(Outcome.invalid)) return Outcome.invalid;
-  if (o.contains(Outcome.warning)) return Outcome.warning;
+  if (error || o.contains(Outcome.warning)) return Outcome.warning;
   return Outcome.valid;
 }
 
 /// Esito complessivo in una frase.
-String overallText(List<SignatureEvaluation> evals) {
-  if (evals.isEmpty) return 'Il documento non contiene firme';
+///
+/// [error] dice che nel documento ci sono firme che non si sono potute
+/// leggere: non vanno mai scambiate per un documento senza firme.
+String overallText(List<SignatureEvaluation> evals, {bool error = false}) {
+  if (evals.isEmpty) return error ? 'Non è stato possibile leggere le firme' : 'Il documento non contiene firme';
   final firme = evals.where((e) => !e.report.isDocumentTimestamp).length;
   final marche = evals.length - firme;
   final invalid = evals.where((e) => e.outcome == Outcome.invalid).length;
@@ -307,24 +340,25 @@ String overallText(List<SignatureEvaluation> evals) {
     if (marche > 0) n(marche, 'marca temporale del documento', 'marche temporali del documento'),
   ].join(' e ');
   if (invalid > 0) return '$parts: ${n(invalid, 'non è valida', 'non sono valide')}';
+  if (error) return '$parts, più altre che non si riescono a leggere';
   if (warning > 0) return '$parts: ${n(warning, 'da controllare', 'da controllare')}';
   return evals.length == 1 ? '$parts, valida' : '$parts, tutte valide';
 }
 
 const verificationLimits =
     'Firmami verifica l\'integrità delle firme e delle marche temporali, la validità dei certificati alla '
-    'data di verifica, la revoca del certificato del firmatario (OCSP o CRL, se raggiungibili) e riconosce '
+    'data di verifica, le modifiche fatte a un PDF dopo la firma, la revoca del certificato del firmatario (OCSP o CRL, se raggiungibili) e riconosce '
     'i certificati della CIE emessi dal Ministero dell\'Interno. Non controlla ancora l\'elenco europeo dei '
     'prestatori qualificati (EUTL).';
 
 /// Rapporto di verifica in testo semplice, da copiare negli appunti.
-String verificationReportText(String documentName, List<SignatureEvaluation> evals, {DateTime? at}) {
+String verificationReportText(String documentName, List<SignatureEvaluation> evals, {DateTime? at, bool error = false}) {
   final b = StringBuffer()
     ..writeln('Rapporto di verifica Firmami')
     ..writeln('Documento: $documentName')
     ..writeln('Verificato il: ${formatDate(DateTime.now(), seconds: true)}')
     ..writeln('Data di riferimento della verifica: ${formatDate(at ?? DateTime.now())}')
-    ..writeln('Esito: ${overallText(evals)}')
+    ..writeln('Esito: ${overallText(evals, error: error)}')
     ..writeln();
   for (var i = 0; i < evals.length; i++) {
     final e = evals[i];
@@ -341,12 +375,28 @@ String verificationReportText(String documentName, List<SignatureEvaluation> eva
 /// Revoca di tutte le firme di un documento, in parallelo: per ogni firma usa
 /// il certificato dell'emittente trovato nella catena. Le marche del documento
 /// e le firme senza catena restano [RevocationStatus.notChecked].
-Future<List<RevocationReport>> checkRevocations(List<SignatureReport> reports, RevocationChecker checker) {
+///
+/// Gli indirizzi da contattare li scrive chi crea il certificato: per un
+/// emittente non riconosciuto il controllo parte solo se l'utente lo chiede
+/// ([unknownIssuers]), altrimenti aprire un documento basterebbe a far sapere
+/// a chi lo ha preparato quando e da dove è stato letto.
+Future<List<RevocationReport>> checkRevocations(
+  List<SignatureReport> reports,
+  RevocationChecker checker, {
+  bool unknownIssuers = false,
+}) {
   return Future.wait([
     for (final r in reports)
       () async {
         final c = r.certificate, path = r.chain?.path;
         if (r.isDocumentTimestamp || c == null) return const RevocationReport.notChecked();
+        final known = r.chain?.status == ChainStatus.cie || r.chain?.status == ChainStatus.cieExpired;
+        if (!known && !unknownIssuers) {
+          return const RevocationReport(
+            status: RevocationStatus.notChecked,
+            message: 'l\'emittente non è riconosciuto e il controllo parte solo su richiesta',
+          );
+        }
         try {
           final issuer = path != null && path.length > 1 ? path[1] : await checker.fetchIssuer(c);
           if (issuer == null) {
@@ -356,9 +406,19 @@ Future<List<RevocationReport>> checkRevocations(List<SignatureReport> reports, R
             );
           }
           return await checker.check(c, issuer);
-        } on Object catch (e) {
-          return RevocationReport(status: RevocationStatus.unknown, message: '$e');
+        } on Object {
+          return const RevocationReport(status: RevocationStatus.unknown, message: 'controllo non riuscito');
         }
       }(),
   ]);
 }
+
+/// Vero se il controllo di revoca di una firma aspetta la richiesta
+/// dell'utente, perché l'emittente non è riconosciuto.
+bool needsRevocationConsent(SignatureEvaluation e) =>
+    e.revocation.status == RevocationStatus.notChecked &&
+    !e.report.isDocumentTimestamp &&
+    e.report.certificate != null &&
+    e.report.chain?.status != ChainStatus.cie &&
+    e.report.chain?.status != ChainStatus.cieExpired &&
+    (e.report.certificate!.ocspUrls.isNotEmpty || e.report.certificate!.crlUrls.isNotEmpty);

@@ -14,7 +14,7 @@ class FileMark {
 
   final DateTime viewedAt;
 
-  /// Aperto con l'app predefinita del sistema e non nell'anteprima di CIE Sign.
+  /// Aperto con l'app predefinita del sistema e non nell'anteprima di Firmami.
   final bool external;
 
   Map<String, Object?> toJson() => {'viewedAt': viewedAt.toUtc().toIso8601String(), if (external) 'external': true};
@@ -54,7 +54,7 @@ class DocumentMarks {
   Outcome? verifiedOutcome;
   String? verifiedSummary;
 
-  /// Ultima firma fatta con CIE Sign e file prodotto.
+  /// Ultima firma fatta con Firmami e file prodotto.
   DateTime? signedAt;
   String? signedOutput;
 
@@ -144,7 +144,7 @@ class Activity {
   };
 }
 
-/// Archivio locale di CIE Sign, in un solo file JSON nella cartella dati
+/// Archivio locale di Firmami, in un solo file JSON nella cartella dati
 /// dell'app: marcature per documento, Recenti e fascicolo di lavoro aperto
 /// (per riprendere dopo una chiusura o uno spegnimento). Contiene solo
 /// impronte, nomi, percorsi ed esiti: mai il contenuto dei documenti.

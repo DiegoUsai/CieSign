@@ -3,7 +3,9 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import 'algorithms.dart';
 import 'der.dart';
+import 'limits.dart';
 import 'oids.dart';
 import 'trust.dart';
 import 'x509.dart';
@@ -155,6 +157,20 @@ class CadesPreparation {
     return CadesPreparation._(content, certificate, attrs, detached);
   }
 
+  /// Come [CadesPreparation.prepare] o [CadesPreparation.cosign], fuori
+  /// dall'isolate dell'interfaccia per i documenti grandi.
+  static Future<CadesPreparation> prepareAsync(
+    Uint8List content,
+    Certificate certificate, {
+    bool cosign = false,
+    DateTime? signingTime,
+  }) => runHeavy(
+    content.length,
+    () => cosign
+        ? CadesPreparation.cosign(content, certificate, signingTime: signingTime)
+        : CadesPreparation.prepare(content, certificate, signingTime: signingTime),
+  );
+
   final Uint8List content;
   final Certificate certificate;
   final Uint8List signedAttributes;
@@ -188,7 +204,7 @@ class SignatureMismatchException implements Exception {
 
 /// Lettura di un SignedData esistente, per la verifica e lo sbustamento.
 class CmsSignedData {
-  CmsSignedData._(this._sd, this.signers, this.certificates, this.content);
+  CmsSignedData._(this._sd, this.signers, this.certificates, this.content, this.contentType, this.unreadableSigners);
 
   /// Accetta DER, BER a lunghezza indefinita e .p7m codificati in Base64.
   factory CmsSignedData.parse(Uint8List bytes) {
@@ -198,6 +214,7 @@ class CmsSignedData {
     final sd = ci[1][0];
     var i = 2;
     final encap = sd[i++];
+    final contentType = encap[0].asOid;
     final content = encap.length > 1 ? encap[1][0].octetValue : null;
     final certs = <Certificate>[];
     final crlsOrCerts = <DerNode>[];
@@ -207,12 +224,26 @@ class CmsSignedData {
     for (final n in crlsOrCerts) {
       if (n.tag == DerTag.context(0)) {
         for (final c in n.children) {
-          if (c.tag == DerTag.sequence) certs.add(Certificate.fromDer(Uint8List.fromList(c.raw)));
+          if (c.tag != DerTag.sequence) continue;
+          try {
+            certs.add(Certificate.fromDer(Uint8List.fromList(c.raw)));
+          } on Object {
+            // Un certificato illeggibile non deve nascondere le firme che
+            // non lo usano né il documento contenuto.
+          }
         }
       }
     }
-    final signers = [for (final s in sd[i].children) CmsSignerInfo._(s, certs)];
-    return CmsSignedData._(sd, signers, certs, content == null ? null : Uint8List.fromList(content));
+    final signers = <CmsSignerInfo>[];
+    var unreadable = 0;
+    for (final s in sd[i].children) {
+      try {
+        signers.add(CmsSignerInfo._(s, certs, contentType));
+      } on Object {
+        unreadable++;
+      }
+    }
+    return CmsSignedData._(sd, signers, certs, content == null ? null : Uint8List.fromList(content), contentType, unreadable);
   }
 
   final DerNode _sd;
@@ -221,6 +252,13 @@ class CmsSignedData {
 
   /// Documento originale, presente solo nelle firme imbustate.
   final Uint8List? content;
+
+  /// Tipo del contenuto firmato (eContentType).
+  final String contentType;
+
+  /// Firme presenti nella busta che il motore non riesce a leggere: vanno
+  /// mostrate all'utente, non ignorate.
+  final int unreadableSigners;
 
   bool get isDetached => content == null;
 
@@ -236,19 +274,21 @@ class CmsSignedData {
 }
 
 class CmsSignerInfo {
-  CmsSignerInfo._(this._node, List<Certificate> certs) {
+  CmsSignerInfo._(this._node, List<Certificate> certs, this._contentType) {
     var i = 1;
     final sid = _node[i++];
     _digestAlg = _node[i++][0].asOid;
     if (_node[i].tag == DerTag.context(0)) _attrs = _node[i++];
-    i++; // algoritmo di firma
+    _signatureAlg = _node[i++];
     signature = Uint8List.fromList(_node[i++].content);
     if (i < _node.length && _node[i].tag == DerTag.context(1)) _unsigned = _node[i];
     certificate = _findCert(sid, certs);
   }
 
   final DerNode _node;
+  final String _contentType;
   late final String _digestAlg;
+  late final DerNode _signatureAlg;
   DerNode? _attrs;
   DerNode? _unsigned;
   late final Uint8List signature;
@@ -265,10 +305,12 @@ class CmsSignerInfo {
   DerNode? _attr(DerNode? set, String oid) {
     if (set == null) return null;
     for (final a in set.children) {
-      if (a[0].asOid == oid) return a[1][0];
+      if (a[0].asOid == oid) return a[1].length == 0 ? null : a[1][0];
     }
     return null;
   }
+
+  int _count(String oid) => _attrs?.children.where((a) => a[0].asOid == oid).length ?? 0;
 
   Uint8List? get messageDigest => _attr(_attrs, Oids.messageDigest)?.content;
 
@@ -283,24 +325,51 @@ class CmsSignerInfo {
     return t == null ? null : Uint8List.fromList(t.raw);
   }
 
+  /// Vero se la firma dichiara, fra gli attributi firmati, il certificato
+  /// usato (signing-certificate o signing-certificate-v2), come richiedono
+  /// CAdES e PAdES: senza, il certificato si potrebbe sostituire con un altro
+  /// che ha la stessa chiave.
+  bool get protectsCertificate =>
+      _count(Oids.signingCertificateV2) > 0 || _count(Oids.signingCertificate) > 0;
+
   /// Controlla che l'impronta del contenuto coincida e che la firma sia
-  /// stata prodotta dalla chiave del certificato. Non controlla la catena né
-  /// la revoca del certificato.
-  SignatureIntegrity checkIntegrity(Uint8List contentDigestSha256) {
+  /// stata prodotta dalla chiave del certificato, con gli algoritmi dichiarati
+  /// dalla firma: [contentDigest] calcola l'impronta del contenuto con l'hash
+  /// richiesto. Non controlla la catena né la revoca del certificato.
+  SignatureIntegrity checkIntegrity(Uint8List Function(DigestAlgorithm) contentDigest) {
     final cert = certificate;
     if (cert == null) return SignatureIntegrity.certificateMissing;
-    if (_digestAlg != Oids.sha256) return SignatureIntegrity.unsupportedAlgorithm;
+    final digest = DigestAlgorithm.fromOid(_digestAlg);
+    if (digest == null) return SignatureIntegrity.unsupportedAlgorithm;
+    final scheme = SignatureScheme.parse(_signatureAlg, fallback: digest);
     final attrs = signedAttributesDer;
-    final List<int> signed;
     if (attrs != null) {
-      if (!_eq(messageDigest ?? const [], contentDigestSha256)) return SignatureIntegrity.contentModified;
-      signed = sha256.convert(attrs).bytes;
-    } else {
-      signed = contentDigestSha256;
+      // RFC 5652, 11.1 e 11.2: i due attributi sono obbligatori e unici.
+      if (_count(Oids.contentType) != 1 || _count(Oids.messageDigest) != 1) return SignatureIntegrity.malformed;
+      if (_attr(_attrs, Oids.contentType)?.asOid != _contentType) return SignatureIntegrity.malformed;
+      if (!_eq(messageDigest ?? const [], contentDigest(digest))) return SignatureIntegrity.contentModified;
+      if (!_certificateMatches(cert)) return SignatureIntegrity.signatureInvalid;
     }
-    return cert.rsaPublicKey.verifySha256(signed, signature)
-        ? SignatureIntegrity.valid
-        : SignatureIntegrity.signatureInvalid;
+    if (scheme == null) return SignatureIntegrity.unsupportedAlgorithm;
+    final signed = attrs != null ? scheme.digest.convert(attrs) : contentDigest(scheme.digest);
+    final ok = cert.verifyDigest(scheme, signed, signature);
+    if (ok == null) return SignatureIntegrity.unsupportedAlgorithm;
+    if (!ok) return SignatureIntegrity.signatureInvalid;
+    return digest.isSecure && scheme.digest.isSecure ? SignatureIntegrity.valid : SignatureIntegrity.weakAlgorithm;
+  }
+
+  /// Il certificato dichiarato negli attributi firmati, se c'è, deve essere
+  /// quello con cui si verifica la firma (RFC 5035).
+  bool _certificateMatches(Certificate cert) {
+    final v2 = _attr(_attrs, Oids.signingCertificateV2);
+    if (v2 != null) {
+      final id = v2[0][0];
+      final hasAlg = id[0].tag == DerTag.sequence;
+      final alg = hasAlg ? DigestAlgorithm.fromOid(id[0][0].asOid) : DigestAlgorithm.sha256;
+      return alg != null && _eq(id[hasAlg ? 1 : 0].content, alg.convert(cert.der));
+    }
+    final v1 = _attr(_attrs, Oids.signingCertificate);
+    return v1 == null || _eq(v1[0][0][0].content, sha1.convert(cert.der).bytes);
   }
 
   static Certificate? _findCert(DerNode sid, List<Certificate> certs) {
@@ -314,7 +383,32 @@ class CmsSignerInfo {
   }
 }
 
-enum SignatureIntegrity { valid, contentModified, signatureInvalid, certificateMissing, unsupportedAlgorithm }
+enum SignatureIntegrity {
+  valid,
+  contentModified,
+  signatureInvalid,
+  certificateMissing,
+
+  /// Struttura contraria allo standard, per esempio un ByteRange che lascia
+  /// scoperta una parte del PDF: la firma non è attendibile.
+  malformed,
+
+  /// Algoritmo che il motore non conosce: la firma non si può giudicare.
+  unsupportedAlgorithm,
+
+  /// Firma che torna, ma fatta con un algoritmo ormai superato (SHA-1).
+  weakAlgorithm,
+
+  /// Firma presente che il motore non riesce a leggere.
+  unreadable;
+
+  /// Vero quando la verifica ha provato che la firma non regge; falso anche
+  /// quando non è stato possibile giudicarla.
+  bool get isBroken => switch (this) {
+    contentModified || signatureInvalid || certificateMissing || malformed => true,
+    valid || unsupportedAlgorithm || weakAlgorithm || unreadable => false,
+  };
+}
 
 bool _eq(List<int> a, List<int> b) {
   if (a.length != b.length) return false;

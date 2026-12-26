@@ -1,4 +1,4 @@
-/// Protocollo di CIE Sign tra PC e smartphone, versione 1 (bozza).
+/// Protocollo di Firmami tra PC e smartphone, versione 1 (bozza).
 ///
 /// - Abbinamento una tantum: il PC mostra un QR code ([PairingOffer]), lo
 ///   smartphone lo inquadra, entrambi mostrano lo stesso codice di sei cifre e
@@ -13,6 +13,8 @@
 library;
 
 export 'src/channel.dart';
+export 'src/document_transfer.dart';
+export 'src/identity_store.dart';
 export 'src/keys.dart' show DeviceIdentity, PairedDevice;
 export 'src/messages.dart';
 export 'src/pairing_offer.dart';

@@ -1,5 +1,5 @@
 name: ciesign_webrtc
-description: Collegamento WebRTC di CIE Sign tra PC e smartphone via internet (data channel sotto il protocollo ciesign_link).
+description: Collegamento WebRTC di Firmami tra PC e smartphone via internet (data channel sotto il protocollo ciesign_link).
 version: 0.1.0
 publish_to: none
 

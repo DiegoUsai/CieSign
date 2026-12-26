@@ -1,5 +1,5 @@
 name: ciesign_docset
-description: Fascicolo di documenti di CIE Sign (più documenti aperti insieme, marcature visto, verificato e firmato che restano tra una sessione e l'altra, recenti) e rapporto di verifica in PDF. Condiviso da app desktop e mobile.
+description: Fascicolo di documenti di Firmami (più documenti aperti insieme, marcature visto, verificato e firmato che restano tra una sessione e l'altra, recenti) e rapporto di verifica in PDF. Condiviso da app desktop e mobile.
 version: 0.1.0
 publish_to: none
 

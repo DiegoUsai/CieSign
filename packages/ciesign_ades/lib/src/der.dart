@@ -42,11 +42,24 @@ class DerNode {
   Uint8List get octetValue {
     if (!isConstructed) return content;
     final b = BytesBuilder(copy: false);
-    for (final c in children) {
-      b.add(c.octetValue);
+    void collect(DerNode n, int depth) {
+      if (depth > maxDepth) throw const FormatException('Struttura DER troppo annidata');
+      if (!n.isConstructed) {
+        b.add(n.content);
+        return;
+      }
+      for (final c in n.children) {
+        collect(c, depth + 1);
+      }
     }
+
+    collect(this, 0);
     return b.toBytes();
   }
+
+  /// Annidamento massimo: i file veri ne usano una decina, quelli costruiti
+  /// per esaurire la memoria migliaia.
+  static const maxDepth = 64;
 
   List<DerNode>? _children;
 
@@ -135,7 +148,10 @@ class DerNode {
   }
 
   /// Decodifica un singolo TLV all'inizio di [bytes].
-  static DerNode parse(Uint8List bytes, [int offset = 0]) {
+  static DerNode parse(Uint8List bytes, [int offset = 0]) => _parse(bytes, offset, 0);
+
+  static DerNode _parse(Uint8List bytes, int offset, int depth) {
+    if (depth > maxDepth) throw const FormatException('Struttura DER troppo annidata');
     final r = _readHeader(bytes, offset);
     if (r.length < 0) {
       // Lunghezza indefinita (BER), usata da alcuni programmi per i .p7m:
@@ -144,7 +160,7 @@ class DerNode {
       while (true) {
         if (p + 2 > bytes.length) throw const FormatException('Struttura BER troncata');
         if (bytes[p] == 0 && bytes[p + 1] == 0) break;
-        p += parse(bytes, p).raw.length;
+        p += _parse(bytes, p, depth + 1).raw.length;
       }
       return DerNode(r.tag, Uint8List.sublistView(bytes, offset, p + 2), r.contentOffset - offset, p - r.contentOffset);
     }
@@ -176,7 +192,7 @@ class DerNode {
         if (tag & 0x20 == 0) throw const FormatException('Lunghezza indefinita su un tipo primitivo');
         return (tag: tag, length: -1, contentOffset: p);
       }
-      if (n > 4) throw const FormatException('Lunghezza DER eccessiva');
+      if (n > 4 || p + n > b.length) throw const FormatException('Lunghezza DER eccessiva');
       len = 0;
       for (var i = 0; i < n; i++) {
         len = (len << 8) | b[p++];

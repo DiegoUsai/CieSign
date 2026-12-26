@@ -103,6 +103,7 @@ class SignRequest extends LinkMessage {
     required this.expiresAt,
     this.visiblePage,
     this.documentAvailable = false,
+    this.readingTime,
   });
 
   final String id;
@@ -110,7 +111,28 @@ class SignRequest extends LinkMessage {
   final int documentSize;
   final SignFormat format;
   final Uint8List signedAttributes;
-  final DateTime expiresAt;
+
+  /// Scadenza secondo l'orologio di questo dispositivo. Fra PC e telefono
+  /// viaggia la durata residua e non solo l'ora: basta un orologio indietro
+  /// di un minuto per far nascere scaduta, o quasi eterna, una richiesta.
+  DateTime expiresAt;
+
+  /// Durata massima accettata, qualunque cosa dichiari il PC.
+  static const maxLifetime = Duration(minutes: 15);
+
+  /// Tempo concesso da quando lo smartphone chiede di vedere il documento:
+  /// leggere un contratto richiede più di un minuto. Nullo se il PC non lo
+  /// prevede.
+  final Duration? readingTime;
+
+  /// Allunga la scadenza perché il documento è stato chiesto. Lo fanno
+  /// entrambi i lati, ciascuno sul proprio orologio.
+  void extendForReading([DateTime? now]) {
+    final t = readingTime;
+    if (t == null) return;
+    final end = (now ?? DateTime.now()).add(t);
+    if (end.isAfter(expiresAt)) expiresAt = end;
+  }
 
   /// Pagina della firma visibile, contando da 1; nullo se invisibile.
   final int? visiblePage;
@@ -129,6 +151,8 @@ class SignRequest extends LinkMessage {
     'fmt': format.name,
     'attrs': base64.encode(signedAttributes),
     'exp': expiresAt.toUtc().toIso8601String(),
+    'ttl': expiresAt.difference(DateTime.now()).inMilliseconds,
+    if (readingTime != null) 'read': readingTime!.inSeconds,
     if (visiblePage != null) 'page': visiblePage,
     if (documentAvailable) 'doc': true,
   };
@@ -139,10 +163,16 @@ class SignRequest extends LinkMessage {
     documentSize: j['size'] as int,
     format: SignFormat.values.byName(j['fmt'] as String),
     signedAttributes: base64.decode(j['attrs'] as String),
-    expiresAt: DateTime.parse(j['exp'] as String),
+    // Le versioni precedenti mandano solo l'ora di scadenza.
+    expiresAt: j['ttl'] is int
+        ? DateTime.now().add(_atMost(Duration(milliseconds: j['ttl'] as int)))
+        : DateTime.parse(j['exp'] as String),
+    readingTime: j['read'] is int ? _atMost(Duration(seconds: j['read'] as int)) : null,
     visiblePage: j['page'] as int?,
     documentAvailable: j['doc'] == true,
   );
+
+  static Duration _atMost(Duration d) => d > maxLifetime ? maxLifetime : d;
 
   /// Impronta SHA-256 che la CIE deve firmare.
   Uint8List get digestToSign => Uint8List.fromList(c.sha256.convert(signedAttributes).bytes);

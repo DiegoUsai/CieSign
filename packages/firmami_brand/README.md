@@ -1,6 +1,6 @@
 # firmami_brand
 
-Marchio dell'app (nome provvisorio di progetto CIE Sign, nome pubblico Firmami):
+Marchio dell'app (nome del repository CieSign, nome pubblico Firmami):
 
 - `FirmamiColors`: rosso del marchio e sfumatura dello splash.
 - `FirmamiLogo`: il telefono a forma di penna (variante A, bianco su rosso con la firma), disegnato in codice, quindi nitido a ogni dimensione.

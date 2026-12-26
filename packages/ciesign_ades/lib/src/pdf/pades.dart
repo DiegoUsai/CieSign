@@ -4,10 +4,15 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
+import '../algorithms.dart';
 import '../cms.dart';
+import '../limits.dart';
+import '../verify.dart';
 import '../x509.dart';
 import 'pdf_document.dart';
 import 'pdf_objects.dart';
+import 'revisions.dart';
+import 'win_ansi.dart';
 
 /// Posizione del riquadro della firma visibile, in punti tipografici con
 /// origine nell'angolo in basso a sinistra del riquadro visibile della pagina.
@@ -31,9 +36,14 @@ class VisibleSignature {
 /// stesso calcolo, così ciò che si vede prima è ciò che si ottiene.
 class SignatureAppearanceText {
   /// Testo libero, sempre sulle righe indicate.
-  SignatureAppearanceText(List<String> lines) : layouts = [lines];
+  SignatureAppearanceText(List<String> lines) : this._([lines]);
 
-  SignatureAppearanceText._(this.layouts);
+  /// Il testo si riduce subito ai caratteri che il riquadro sa scrivere, così
+  /// anteprima e PDF firmato mostrano la stessa cosa.
+  SignatureAppearanceText._(List<List<String>> layouts)
+    : layouts = [
+        for (final l in layouts) [for (final s in l) WinAnsi.printable(s)],
+      ];
 
   /// Testo della firma con la CIE: titolare come nel certificato, data e ora
   /// locali della firma.
@@ -88,17 +98,16 @@ class SignatureAppearanceText {
   }
 
   /// Larghezza di [s] in Helvetica, in multipli del corpo (metriche AFM
-  /// standard; i caratteri fuori tabella contano come "?").
+  /// standard).
   static double helveticaWidth(String s) {
     var w = 0;
-    for (final c in s.runes) {
-      w += (c >= 0x20 && c <= 0xff) ? _helvetica[c - 0x20] : 556;
+    for (final c in WinAnsi.encode(s)) {
+      w += c >= 0x20 ? _helvetica[c - 0x20] : 0;
     }
     return w / 1000;
   }
 
-  // Larghezze Helvetica (Adobe Core14 AFM) dei caratteri WinAnsi 0x20-0xFF;
-  // 0x80-0x9F non usati da _winAnsi, messi alla larghezza media.
+  // Larghezze Helvetica (Adobe Core14 AFM) dei caratteri WinAnsi 0x20-0xFF.
   static const _helvetica = [
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, //
     556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, //
@@ -106,8 +115,8 @@ class SignatureAppearanceText {
     667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, //
     333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, //
     556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 556, //
-    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, //
-    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, //
+    556, 350, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350, //
+    350, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 350, 500, 667, //
     278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333, //
     400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611, //
     667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278, //
@@ -153,6 +162,7 @@ class PadesPreparation {
     int reservedBytes = defaultReservedBytes,
   }) {
     final doc = PdfDocument.parse(pdf);
+    if (docMdpPermission(doc) == 1) throw const CertifiedPdfException();
     final when = signingTime ?? DateTime.now();
     final w = _IncrementalWriter(doc);
 
@@ -246,21 +256,52 @@ class PadesPreparation {
     w.put(sigRef, sig);
 
     final out = w.build();
-    final text = latin1.decode(out);
-    final brPos = text.lastIndexOf(_byteRangePlaceholder);
-    final cPos = text.indexOf('/Contents <', brPos) + '/Contents '.length;
+    // I segnaposto stanno nella parte aggiunta: non serve scorrere il file.
+    final brPos = _indexOf(out, _byteRangePlaceholder, pdf.length);
+    final cPos = _indexOf(out, '/Contents <', brPos) + '/Contents '.length;
     final cLen = reservedBytes * 2 + 2;
     final range = [0, cPos, cPos + cLen, out.length - (cPos + cLen)];
     final brText = '[${range.map((v) => v.toString().padLeft(10, '0')).join(' ')}]';
     final brBytes = latin1.encode(brText.padRight(_byteRangePlaceholder.length));
     out.setRange(brPos, brPos + brBytes.length, brBytes);
 
-    final digest = sha256.convert([
-      ...Uint8List.sublistView(out, 0, range[1]),
-      ...Uint8List.sublistView(out, range[2]),
-    ]);
-    final attrs = CmsBuilder.signedAttributes(contentDigest: digest.bytes, certificate: certificate);
-    return PadesPreparation._(out, range, cPos, cLen, certificate, attrs, Uint8List.fromList(digest.bytes));
+    final digest = DigestAlgorithm.sha256.convertRanges(out, [(0, range[1]), (range[2], out.length)]);
+    final attrs = CmsBuilder.signedAttributes(contentDigest: digest, certificate: certificate);
+    return PadesPreparation._(out, range, cPos, cLen, certificate, attrs, digest);
+  }
+
+  /// Come [prepare], fuori dall'isolate dell'interfaccia per i PDF grandi.
+  static Future<PadesPreparation> prepareAsync(
+    Uint8List pdf,
+    Certificate certificate, {
+    VisibleSignature? visible,
+    DateTime? signingTime,
+  }) => runHeavy(pdf.length, () => prepare(pdf, certificate, visible: visible, signingTime: signingTime));
+
+  /// Impronta di un PDF preparato per la firma, ricalcolata da chi lo riceve
+  /// (lo smartphone, UC10); nullo se il file non è un PDF preparato in modo
+  /// regolare. L'unico campo di firma ancora vuoto deve coprire tutto il file.
+  static Uint8List? preparedDigest(Uint8List pdf) {
+    try {
+      final empty = PadesVerifier.emptySignatureRanges(pdf);
+      if (empty.length != 1 || empty.single.last != pdf.length) return null;
+      final [start, gap, next, end] = empty.single;
+      return DigestAlgorithm.sha256.convertRanges(pdf, [(start, gap), (next, end)]);
+    } on Object {
+      return null;
+    }
+  }
+
+  static int _indexOf(Uint8List data, String pattern, int from) {
+    final p = latin1.encode(pattern);
+    outer:
+    for (var i = from; i <= data.length - p.length; i++) {
+      for (var j = 0; j < p.length; j++) {
+        if (data[i + j] != p[j]) continue outer;
+      }
+      return i;
+    }
+    throw StateError('Segnaposto della firma non trovato');
   }
 
   static const _byteRangePlaceholder = '[0000000000 0000000000 0000000000 0000000000]';
@@ -332,7 +373,7 @@ class PadesPreparation {
       ..writeln('BT /F1 ${PdfNumber.format(size)} Tf 0.1 0.1 0.1 rg');
     var y = h - pad - size;
     for (var i = 0; i < n; i++) {
-      final s = PdfString(Uint8List.fromList(_winAnsi(lines[i]))).toBytes();
+      final s = PdfString(WinAnsi.encode(lines[i])).toBytes();
       sb.writeln('1 0 0 1 ${PdfNumber.format(pad)} ${PdfNumber.format(y)} Tm ${latin1.decode(s)} Tj');
       y -= lead;
     }
@@ -356,10 +397,16 @@ class PadesPreparation {
       Uint8List.fromList(latin1.encode(sb.toString())),
     );
   }
+}
 
-  /// WinAnsi coincide con Latin-1 per le lettere accentate italiane; i
-  /// caratteri fuori tabella diventano "?".
-  static List<int> _winAnsi(String s) => [for (final c in s.runes) c < 0x100 ? c : 0x3f];
+/// Il PDF è certificato e chi lo ha certificato non ammette altre firme:
+/// aggiungerne una renderebbe non valida la certificazione (DocMDP, P = 1).
+class CertifiedPdfException implements Exception {
+  const CertifiedPdfException();
+  @override
+  String toString() =>
+      'Questo PDF è certificato e chi lo ha emesso non ammette altre firme al suo interno. '
+      'Puoi firmarlo in formato .p7m (CAdES), che lascia il PDF intatto.';
 }
 
 /// Valore scritto così com'è, per i segnaposto di lunghezza fissa.
@@ -378,6 +425,7 @@ class _IncrementalWriter {
   final PdfDocument doc;
   int _next;
   final Map<int, (int gen, PdfObject obj)> _objects = {};
+  final Map<int, ({int generation, int offset, bool compressed, int index})> _kept = {};
 
   PdfRef allocate() => PdfRef(_next++, 0);
 
@@ -389,6 +437,13 @@ class _IncrementalWriter {
     if (last != 0x0a && last != 0x0d) out.addByte(0x0a);
     final offsets = <int, int>{};
     final numbers = _objects.keys.toList()..sort();
+    // Se la xref originale è danneggiata non c'è una sezione precedente a cui
+    // rimandare: si scrive l'elenco completo degli oggetti ritrovati.
+    if (doc.wasReconstructed) {
+      for (final n in doc.objectNumbers) {
+        if (!_objects.containsKey(n)) _kept[n] = doc.location(n)!;
+      }
+    }
     for (final n in numbers) {
       final (gen, obj) = _objects[n]!;
       offsets[n] = out.length;
@@ -426,10 +481,12 @@ class _IncrementalWriter {
   void _writeXrefTable(BytesBuilder out, Map<int, int> offsets, List<int> numbers, PdfDict trailer) {
     final xref = out.length;
     final sb = StringBuffer('xref\n');
-    for (final (start, count) in _runs(numbers)) {
+    if (_kept.isNotEmpty) sb.write('0 1\n0000000000 65535 f\r\n');
+    for (final (start, count) in _runs([...numbers, ..._kept.keys.where((n) => n != 0)]..sort())) {
       sb.write('$start $count\n');
       for (var n = start; n < start + count; n++) {
-        sb.write('${offsets[n]!.toString().padLeft(10, '0')} ${_objects[n]!.$1.toString().padLeft(5, '0')} n\r\n');
+        final off = offsets[n] ?? _kept[n]!.offset, gen = _objects[n]?.$1 ?? _kept[n]!.generation;
+        sb.write('${off.toString().padLeft(10, '0')} ${gen.toString().padLeft(5, '0')} n\r\n');
       }
     }
     sb.write('trailer\n');
@@ -438,19 +495,27 @@ class _IncrementalWriter {
     out.add(latin1.encode('\nstartxref\n$xref\n%%EOF\n'));
   }
 
+  static List<int> _be32(int v) => [(v >> 24) & 0xff, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff];
+
   void _writeXrefStream(BytesBuilder out, Map<int, int> offsets, List<int> numbers, PdfDict trailer) {
     final xrefNumber = _next++;
     trailer['Size'] = PdfNumber(_next);
     final xref = out.length;
     offsets[xrefNumber] = xref;
-    final all = [...numbers, xrefNumber];
+    final all = [...numbers, xrefNumber, ..._kept.keys]..sort();
     final rows = BytesBuilder();
     for (final n in all) {
+      final kept = _kept[n];
+      if (kept != null) {
+        final (type, last) = kept.compressed ? (2, kept.index) : (1, kept.generation);
+        rows.add([type, ..._be32(kept.offset), (last >> 8) & 0xff, last & 0xff]);
+        continue;
+      }
       final off = offsets[n]!;
       final gen = n == xrefNumber ? 0 : _objects[n]!.$1;
       rows
         ..addByte(1)
-        ..add([(off >> 24) & 0xff, (off >> 16) & 0xff, (off >> 8) & 0xff, off & 0xff])
+        ..add(_be32(off))
         ..add([(gen >> 8) & 0xff, gen & 0xff]);
     }
     final index = <PdfObject>[];
